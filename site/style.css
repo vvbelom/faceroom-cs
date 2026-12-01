@@ -371,3 +371,18 @@ table.ppl.adm td.who { white-space: normal; min-width: 150px; }
 table.ppl td .sp { margin-top: 3px; color: var(--muted); font-size: 12px; }
 table.ppl .stars { white-space: nowrap; }
 @media (max-width: 640px) { table.ppl tr.neg { box-shadow: inset 3px 0 0 var(--bad); } table.ppl tr.neg td:first-child { box-shadow: none; } }
+
+/* Личный кабинет: разделы-гармошки (по умолчанию свёрнуты; заказчица, 01.12: «ниже разворачивающиеся дашборды»),
+   клиенты эксперта без карточки рекомендаций */
+details.fold { margin: 0 0 14px; background: var(--card); border-radius: 16px; box-shadow: var(--shadow); }
+details.fold > summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px; cursor: pointer; list-style: none; }
+details.fold > summary::-webkit-details-marker { display: none; }
+details.fold > summary::after { content: "+"; font-size: 22px; line-height: 1; color: var(--accent-ink); }
+details.fold[open] > summary::after { content: "–"; }
+details.fold > summary b { display: block; font-size: 17px; }
+details.fold .fold-sub { display: block; margin-top: 2px; font-size: 13px; color: var(--muted); }
+details.fold > .fold-body { padding: 0 14px 14px; }
+details.fold > .fold-body .card { box-shadow: none; border: 1px solid var(--line); }
+tr.sub-row td { background: var(--card-2); }
+ul.miss { margin: 6px 0 4px; padding: 0; list-style: none; display: grid; gap: 4px; font-size: 13px; }
+ul.miss .miss-day { color: var(--muted); font-variant-numeric: tabular-nums; }

@@ -1705,8 +1705,10 @@ function viewAdmins(root) {
 const lkData = () => DATA.lk || null;
 const LK_EXPERTS_PAGE = 30;
 
+// Сумма по дням: пришли, карточка на визите, уже была карточка, заполнили (у кого не было), с карточкой,
+// зарегистрированы до визита и после; по экспертам — то же и клиенты без карточки (кому дозаполнить).
 function lkTotals(days, studio = state.studio) {
-  const t = { visits: 0, cards: 0, withCard: 0, regs: 0, daysWithData: 0, experts: new Map() };
+  const t = { visits: 0, cards: 0, had: 0, filled: 0, withCard: 0, regBefore: 0, regAfter: 0, regs: 0, daysWithData: 0, experts: new Map() };
   for (const day of days) {
     const snap = (lkData().days || {})[day];
     if (!snap) continue;
@@ -1715,27 +1717,41 @@ function lkTotals(days, studio = state.studio) {
     for (const [name, r] of Object.entries(snap.studios || {})) {
       if (studio && name !== studio) continue;
       t.visits += r.visits || 0; t.cards += r.cards || 0; t.withCard += r.with_card || 0;
+      t.had += r.had || 0; t.filled += r.filled || 0; t.regBefore += r.reg_before || 0; t.regAfter += r.reg_after || 0;
       if (studio) t.regs += r.registrations || 0;
       for (const [id, e] of Object.entries(r.experts || {})) {
         const key = `${name}|${id}`;
-        if (!t.experts.has(key)) t.experts.set(key, { studio: name, name: e.name || "без имени", visits: 0, cards: 0, withCard: 0 });
+        if (!t.experts.has(key)) t.experts.set(key, { studio: name, name: e.name || "без имени", visits: 0, cards: 0, had: 0, filled: 0, withCard: 0, missing: [] });
         const a = t.experts.get(key);
         a.visits += e.visits || 0; a.cards += e.cards || 0; a.withCard += e.with_card || 0;
+        a.had += e.had || 0; a.filled += e.filled || 0;
+        for (const [who, phone] of e.missing || []) a.missing.push({ day, who, phone });
       }
     }
   }
+  t.expected = t.visits - t.had;
+  for (const e of t.experts.values()) e.expected = e.visits - e.had;
   return t;
 }
 
-// Активные за период — готовым числом из кабинета: день, неделя (с понедельника)
-// или месяц. Другие наборы дней (окно графика) так не посчитать — null.
-function lkActive(days) {
-  const a = lkData().active || {};
-  if (days.length === 1) return (a.day || {})[days[0]] ?? null;
+// Разные люди за период — готовыми числами из кабинета (сложить дни нельзя): день, неделя (с понедельника)
+// или месяц. Другие наборы дней так не посчитать — null.
+function lkBucketKey(days) {
+  if (days.length === 1) return ["day", days[0]];
   const last = days[days.length - 1];
-  if (days[0] === mondayOf(days[0]) && mondayOf(last) === days[0]) return (a.week || {})[days[0]] ?? null;
-  if (days[0] === firstOfMonth(days[0]) && last.slice(0, 7) === days[0].slice(0, 7)) return (a.month || {})[days[0].slice(0, 7)] ?? null;
+  if (days[0] === mondayOf(days[0]) && mondayOf(last) === days[0]) return ["week", days[0]];
+  if (days[0] === firstOfMonth(days[0]) && last.slice(0, 7) === days[0].slice(0, 7)) return ["month", days[0].slice(0, 7)];
   return null;
+}
+function lkActive(days) {
+  const k = lkBucketKey(days);
+  return k ? ((lkData().active || {})[k[0]] || {})[k[1]] ?? null : null;
+}
+function lkBucket(days, studio = state.studio) {
+  const k = lkBucketKey(days);
+  const b = k ? ((lkData().buckets || {})[k[0]] || {})[k[1]] : null;
+  if (!b) return null;
+  return { ...(b[studio || "all"] || { visits: 0, card: 0, expected: 0, filled: 0 }), regs: b.regs || 0 };
 }
 
 function lkRatings(days, studio = state.studio) {
@@ -1751,10 +1767,55 @@ function lkRatings(days, studio = state.studio) {
   return { counts, list };
 }
 
-function lkCells(t) {
+// Карточки — по студиям и экспертам (заказчица, 01.12): пришли, уже была карточка, заполнили на визите, заполнение
+// (от тех, у кого карточки не было), всего с карточкой (были + заполнили) от пришедших.
+function lkCardCells(t) {
   return [el("td", { "data-l": "Пришли" }, t.visits ? String(t.visits) : "—"),
-    el("td", { "data-l": "Карточка на визите" }, frac(t.cards, t.visits)),
-    el("td", { "data-l": "С карточкой" }, frac(t.withCard, t.visits))];
+    el("td", { "data-l": "Уже с карточкой" }, t.visits ? String(t.had) : "—"),
+    el("td", { "data-l": "Заполнили на визите" }, t.visits ? String(t.filled) : "—"),
+    el("td", { "data-l": "Заполнение" }, frac(t.filled, t.expected)),
+    el("td", { "data-l": "Всего с карточкой" }, frac(t.had + t.filled, t.visits))];
+}
+// Регистрации — по студиям: пришли, уже были в кабинете, зарегистрировались, доля регистраций среди тех, кого
+// в кабинете не было, и всех зарегистрированных среди пришедших.
+function lkRegCells(t) {
+  return [el("td", { "data-l": "Пришли" }, t.visits ? String(t.visits) : "—"),
+    el("td", { "data-l": "Уже в кабинете" }, t.visits ? String(t.regBefore) : "—"),
+    el("td", { "data-l": "Зарегистрировались" }, t.visits ? String(t.regAfter) : "—"),
+    el("td", { "data-l": "Регистрации" }, frac(t.regAfter, t.visits - t.regBefore)),
+    el("td", { "data-l": "Всего в кабинете" }, frac(t.regBefore + t.regAfter, t.visits))];
+}
+
+// Раскрывающийся блок раздела (по умолчанию свёрнут; заказчица, 01.12: «ниже разворачивающиеся дашборды»)
+function lkFold(id, title, sub, build) {
+  const body = el("div", { class: "fold-body" });
+  const box = el("details", { class: "fold", ontoggle: () => {
+    state.lkOpen = { ...(state.lkOpen || {}), [id]: box.open };
+    if (box.open && !body.childElementCount) build(body);
+  } }, el("summary", {}, el("span", {}, el("b", {}, title), sub ? el("span", { class: "fold-sub" }, sub) : null)), body);
+  if ((state.lkOpen || {})[id]) { box.open = true; build(body); }
+  return box;
+}
+
+// По дням или неделям — для графиков разделов
+function lkGrainSeg(grains, onPick) {
+  const names = { day: "По дням", week: "По неделям", month: "По месяцам" };
+  const cur = grains.includes(state.lkGrain) ? state.lkGrain : grains[0];
+  return el("div", { class: "seg kind", role: "group", "aria-label": "Шаг графика" },
+    grains.map(g => el("button", { type: "button", "aria-pressed": String(cur === g), onclick: () => { state.lkGrain = g; onPick(); } }, names[g])));
+}
+function lkSteps(cd, grain) {
+  if (grain === "week") {
+    const out = new Map();
+    for (const d of cd) { const m = mondayOf(d); if (!out.has(m)) out.set(m, []); out.get(m).push(d); }
+    return [...out.entries()].map(([m, ds]) => ({ key: m, label: `с ${short(m)}`, title: `Неделя с ${longDay(m)}`, days: ds }));
+  }
+  if (grain === "month") {
+    const out = new Map();
+    for (const d of cd) { const m = d.slice(0, 7); if (!out.has(m)) out.set(m, []); out.get(m).push(d); }
+    return [...out.entries()].map(([m, ds]) => ({ key: m, label: monthLabel(m), title: monthLabel(m), days: ds }));
+  }
+  return cd.map(d => ({ key: d, label: short(d), title: longDay(d), days: [d] }));
 }
 
 function viewLk(root) {
@@ -1765,92 +1826,155 @@ function viewLk(root) {
   }
   const days = periodDays(), before = prevDays(days), label = periodLabel();
   const t = lkTotals(days), tb = lkTotals(before);
+  const b = lkBucket(days), bb = lkBucket(before);
   const active = lkActive(days), activeBefore = lkActive(before);
-  const rt = lkRatings(days), rs = ratingSummary(rt.counts);
-  const since = lk.since && lk.since > days[0] ? ` · считаются с ${short(lk.since)}` : "";
+  const tot = lk.totals || {};
+  const where = state.studio ? "в студии" : "по сети";
+  const regs = state.studio ? t.regs : (b ? b.regs : t.regs);
+  const regsBefore = state.studio ? tb.regs : (bb ? bb.regs : tb.regs);
+
+  // Плитки (заказчица, 01.12): кабинет за всё время, активные, регистрации и клиенты с карточкой — от разных клиентов
+  // за период, заполнение карточек — от тех, у кого их ещё не было. Оценки из кабинета — в «Отзывах».
   root.append(el("div", { class: "tiles six" },
-    tile({ label: "Пришли в студии", key: "--calls", value: t.daysWithData ? String(t.visits) : "—",
-           sub: t.daysWithData ? `разные клиенты за каждый день${since}` : "нет данных",
-           delta: { now: t.visits, before: tb.daysWithData ? tb.visits : null, unit: "pct", better: "up", label } }),
-    tile({ label: "Карточка на визите", key: "--accent", value: fmtPct(pct(t.cards, t.visits)),
-           sub: t.visits ? `${t.cards} из ${t.visits} — заполнена к этому визиту` : "нет данных",
-           delta: { now: pct(t.cards, t.visits), before: tb.visits ? pct(tb.cards, tb.visits) : null, unit: "pp", better: "up", label } }),
-    tile({ label: "С карточкой", key: "--primary", value: fmtPct(pct(t.withCard, t.visits)),
-           sub: t.visits ? `${t.withCard} из ${t.visits} — в том числе с прошлых визитов курса` : "нет данных",
-           delta: { now: pct(t.withCard, t.visits), before: tb.visits ? pct(tb.withCard, tb.visits) : null, unit: "pp", better: "up", label } }),
-    tile({ label: "Регистрации в кабинете", value: t.daysWithData ? String(t.regs) : "—",
-           sub: state.studio ? "студия — по первой карточке клиента в YClients" : "новые клиенты кабинета",
-           delta: { now: t.regs, before: tb.daysWithData ? tb.regs : null, unit: "pct", better: "up", label } }),
+    tile({ label: "Пользователи кабинета", value: tot.accounts !== undefined ? String(tot.accounts) : "—",
+           sub: `зарегистрированы за всё время${tot.on ? ` · на ${short(tot.on)}` : ""} · по сети` }),
+    tile({ label: "С карточкой рекомендаций", key: "--primary", value: fmtPct(pct(tot.with_card || 0, tot.accounts || 0)),
+           sub: tot.accounts ? `${tot.with_card || 0} из ${tot.accounts} пользователей кабинета · карточка не старше ${lk.with_card_days || 120} дн.` : "пользователей пока нет" }),
     tile({ label: "Активные в кабинете", value: active === null ? "—" : String(active),
            sub: active === null ? "нет данных" : `${plural(active, "клиент заходил", "клиента заходили", "клиентов заходили")} · по всей сети`,
            delta: { now: active, before: activeBefore, unit: "pct", better: "up", label } }),
-    tile({ label: "Оценки из кабинета", value: String(rs.total),
-           sub: rs.total ? `средняя ${ruNum(rs.avg)} · 1–3★: ${rs.neg}` : "оценок визитов нет" })));
+    tile({ label: "Регистрации за период", key: "--calls", value: b ? fmtPct(pct(regs, b.visits)) : String(regs),
+           sub: b ? `${regs} ${plural(regs, "регистрация", "регистрации", "регистраций")} · от ${b.visits} разных клиентов ${where}` : "регистраций в кабинете",
+           delta: { now: regs, before: regsBefore, unit: "pct", better: "up", label } }),
+    tile({ label: "Клиенты с карточкой", key: "--accent", value: b ? fmtPct(pct(b.card, b.visits)) : "—",
+           sub: b ? `${b.card} из ${b.visits} разных клиентов — карточка была или её заполнили` : "нет данных",
+           delta: { now: b ? pct(b.card, b.visits) : null, before: bb ? pct(bb.card, bb.visits) : null, unit: "pp", better: "up", label } }),
+    tile({ label: "Заполнение карточек", key: "--messages", value: fmtPct(pct(t.filled, t.expected)),
+           sub: t.expected ? `${t.filled} из ${t.expected} — у кого карточки ещё не было` : "нет данных",
+           delta: { now: pct(t.filled, t.expected), before: tb.expected ? pct(tb.filled, tb.expected) : null, unit: "pp", better: "up", label } })));
 
-  const cd = chartDays();
-  const at = d => ((lk.days || {})[d] ? lkTotals([d]) : null);
-  const totals = cd.map(at);
-  const share = (num) => totals.map(x => (x && x.visits ? pct(x[num], x.visits) : null));
-  const detail = (num) => totals.map(x => (x && x.visits ? `${x[num]} из ${x.visits}` : null));
-  const cap = `${state.studio || allLabel()} · ${periodCaption(cd)}`;
-  root.append(el("div", { class: "grid2" },
-    el("div", { class: "card" }, el("h2", {}, "Карточки рекомендаций по дням, %"),
-      el("p", { class: "cap" }, `${cap} · от пришедших в студию`),
-      chart({ kind: "line", labels: cd.map(short), tipTitle: i => longDay(cd[i]), yMax: 100, fmt: v => `${ruNum(v)}%`,
-              aria: "Доля пришедших с карточкой рекомендаций по дням: на визите и с карточкой с прошлых визитов",
-              series: [{ name: "Карточка на визите", color: "--accent", values: share("cards"), detail: detail("cards") },
-                       { name: "С карточкой", color: "--primary", values: share("withCard"), detail: detail("withCard"), dash: true }] })),
-    el("div", { class: "card" }, el("h2", {}, "Пришли и карточки по дням"), el("p", { class: "cap" }, cap),
-      chart({ kind: "line", labels: cd.map(short), tipTitle: i => longDay(cd[i]), integer: true,
-              aria: "Пришли в студию и карточки на визите по дням",
-              series: [{ name: "Пришли", color: "--calls", values: totals.map(x => (x ? x.visits : null)), fill: true },
-                       { name: "Карточка на визите", color: "--accent", values: totals.map(x => (x ? x.cards : null)) }] }))));
+  const cap = `${state.studio || allLabel()} · ${periodCaption(days)}`;
 
-  if (!state.studio && DATA.studios.length > 1) {
-    const rows = DATA.studios.map(s => {
-      const st = lkTotals(days, s);
-      if (!st.visits && !st.regs) return null;
-      return el("tr", { class: "click", onclick: () => setStudio(s) }, el("td", {}, s), lkCells(st),
-        el("td", { "data-l": "Регистрации" }, String(st.regs || "—")));
-    }).filter(Boolean);
-    if (rows.length) {
-      const studioRegs = sum(DATA.studios.map(s => lkTotals(days, s).regs));
-      rows.push(el("tr", { class: "total" }, el("td", {}, allLabel()), lkCells(t), el("td", {}, String(studioRegs || "—"))));
-      const tbl = table(["Студия", "Пришли", "Карточка на визите", "С карточкой", "Регистрации"], rows);
-      root.append(el("div", { class: "card" },
-        el("div", { class: "card-head" }, el("h2", {}, "По студиям"), dlButton("личный-кабинет-по-студиям.csv", () => tbl)),
-        el("p", { class: "cap" }, `${periodCaption(days)} · нажмите на студию, чтобы посмотреть её экспертов`), tbl));
-    }
-  }
+  // ── Карточки рекомендаций
+  root.append(lkFold("cards", "Карточки рекомендаций", "заполнение по дням и неделям, по студиям и экспертам", body => {
+    const draw = () => {
+      body.textContent = "";
+      const grain = state.lkGrain === "week" ? "week" : "day";
+      const steps = lkSteps(chartDays(), grain);
+      const st = steps.map(s => lkTotals(s.days));
+      body.append(el("div", { class: "card" }, el("h2", {}, "Заполнение карточек, %"),
+        el("p", { class: "cap" }, `${state.studio || allLabel()} · ${periodCaption(chartDays())} · от клиентов, у кого карточки ещё не было`),
+        lkGrainSeg(["day", "week"], draw),
+        chart({ kind: "line", labels: steps.map(s => s.label), tipTitle: i => steps[i].title, yMax: 100, fmt: v => `${ruNum(v)}%`,
+                aria: "Заполнение карточек рекомендаций и доля клиентов с карточкой",
+                series: [{ name: "Заполнение", color: "--messages", values: st.map(x => (x.expected ? pct(x.filled, x.expected) : null)), detail: st.map(x => (x.expected ? `${x.filled} из ${x.expected}` : null)) },
+                         { name: "Всего с карточкой", color: "--primary", values: st.map(x => (x.visits ? pct(x.had + x.filled, x.visits) : null)), detail: st.map(x => (x.visits ? `${x.had + x.filled} из ${x.visits}` : null)), dash: true }] })));
 
-  // Экспертов по сети — десятки: сначала самые загруженные, остальные — «Показать ещё»; CSV — всех.
-  const experts = [...t.experts.values()].filter(e => e.visits > 0)
-    .sort((a, b) => b.visits - a.visits || a.name.localeCompare(b.name, "ru"));
-  const expertsTable = list => table(["Эксперт", "Студия", "Пришли", "Карточка на визите", "С карточкой"], list.map(e => el("tr", {},
-    el("td", { "data-l": "Эксперт", class: "who" }, e.name), el("td", { "data-l": "Студия" }, e.studio), lkCells(e))));
-  const expertsBox = el("div", {});
-  const drawExperts = limit => {
-    expertsBox.textContent = "";
-    if (!experts.length) { expertsBox.append(el("div", { class: "empty-box" }, "За этот период визитов нет")); return; }
-    expertsBox.append(expertsTable(experts.slice(0, limit)));
-    if (experts.length > limit) expertsBox.append(el("button", { class: "more", type: "button", onclick: () => drawExperts(limit + LK_EXPERTS_PAGE) },
-      `Показать ещё (${experts.length - limit})`));
-  };
-  drawExperts(LK_EXPERTS_PAGE);
-  root.append(el("div", { class: "card" },
-    el("div", { class: "card-head" }, el("h2", {}, "По экспертам"),
-      experts.length ? dlButton("личный-кабинет-по-экспертам.csv", () => expertsTable(experts)) : null),
-    el("p", { class: "cap" }, `${state.studio || allLabel()} · ${periodCaption(days)} · сотрудник записи в YClients`), expertsBox));
+      if (!state.studio && DATA.studios.length > 1) {
+        const rows = DATA.studios.map(s => {
+          const sx = lkTotals(days, s);
+          return sx.visits ? el("tr", { class: "click", onclick: () => setStudio(s) }, el("td", {}, s), lkCardCells(sx)) : null;
+        }).filter(Boolean);
+        if (rows.length) {
+          rows.push(el("tr", { class: "total" }, el("td", {}, allLabel()), lkCardCells(t)));
+          const tbl = table(["Студия", "Пришли", "Уже с карточкой", "Заполнили на визите", "Заполнение", "Всего с карточкой"], rows);
+          body.append(el("div", { class: "card" },
+            el("div", { class: "card-head" }, el("h2", {}, "По студиям"), dlButton("карточки-по-студиям.csv", () => tbl)),
+            el("p", { class: "cap" }, `${periodCaption(days)} · нажмите на студию, чтобы посмотреть её экспертов`), tbl));
+        }
+      }
+
+      // Экспертов по сети — десятки: сначала самые загруженные; нажатие — клиенты без карточки (кому дозаполнить)
+      const experts = [...t.experts.values()].filter(e => e.visits > 0)
+        .sort((a, b2) => b2.visits - a.visits || a.name.localeCompare(b2.name, "ru"));
+      const box = el("div", {});
+      const expertRows = list => list.flatMap(e => {
+        const open = state.lkExpert === `${e.studio}|${e.name}`;
+        const row = el("tr", { class: "click", onclick: () => { state.lkExpert = open ? null : `${e.studio}|${e.name}`; drawExperts(shown); } },
+          el("td", { "data-l": "Эксперт", class: "who" }, `${open ? "▾" : "▸"} ${e.name}`), el("td", { "data-l": "Студия" }, e.studio), lkCardCells(e));
+        if (!open) return [row];
+        const missing = e.missing.slice().sort((x, y) => (x.day < y.day ? 1 : -1));
+        const detail = el("tr", { class: "sub-row" }, el("td", { colspan: "7" }, missing.length
+          ? el("div", {}, el("p", { class: "cap" }, `Без карточки рекомендаций — ${missing.length}: можно дозаполнить в боте экспертов`),
+            el("ul", { class: "miss" }, missing.map(m => el("li", {}, el("span", { class: "miss-day" }, short(m.day)), " ", m.who, m.phone ? [" · ", externalPhoneLink("messages", m.phone)] : null))))
+          : el("p", { class: "cap" }, "У всех клиентов за период карточка есть")));
+        return [row, detail];
+      });
+      let shown = LK_EXPERTS_PAGE;
+      const drawExperts = limit => {
+        shown = limit;
+        box.textContent = "";
+        if (!experts.length) { box.append(el("div", { class: "empty-box" }, "За этот период визитов нет")); return; }
+        box.append(table(["Эксперт", "Студия", "Пришли", "Уже с карточкой", "Заполнили на визите", "Заполнение", "Всего с карточкой"], expertRows(experts.slice(0, limit))));
+        if (experts.length > limit) box.append(el("button", { class: "more", type: "button", onclick: () => drawExperts(limit + LK_EXPERTS_PAGE) },
+          `Показать ещё (${experts.length - limit})`));
+      };
+      drawExperts(LK_EXPERTS_PAGE);
+      const csv = () => table(["Эксперт", "Студия", "Пришли", "Уже с карточкой", "Заполнили на визите", "Заполнение", "Всего с карточкой"],
+        experts.map(e => el("tr", {}, el("td", {}, e.name), el("td", {}, e.studio), lkCardCells(e))));
+      body.append(el("div", { class: "card" },
+        el("div", { class: "card-head" }, el("h2", {}, "По экспертам"), experts.length ? dlButton("карточки-по-экспертам.csv", csv) : null),
+        el("p", { class: "cap" }, `${cap} · сотрудник записи в YClients · нажмите на эксперта — клиенты без карточки`), box));
+    };
+    draw();
+  }));
+
+  // ── Регистрации в кабинете
+  root.append(lkFold("regs", "Регистрации в кабинете", "регистрации, клиенты с карточкой, активные, по студиям", body => {
+    const draw = () => {
+      body.textContent = "";
+      const grain = ["week", "month"].includes(state.lkGrain) ? state.lkGrain : "day";
+      const cd = chartDays();
+      const stepsDw = lkSteps(cd, grain === "month" ? "week" : grain);
+      const regAt = s => (state.studio ? lkTotals(s.days).regs : sum(s.days.map(d => ((lk.days || {})[d] || {}).registrations || 0)));
+      const acc = s => (lk.accounts_daily || {})[s.days[s.days.length - 1]] || null;
+      const actSteps = lkSteps(cd, grain);
+      const actAt = s => ((lk.active || {})[grain] || {})[grain === "day" ? s.key : s.key] ?? null;
+      body.append(lkGrainSeg(["day", "week", "month"], draw));
+      body.append(el("div", { class: "grid2" },
+        el("div", { class: "card" }, el("h2", {}, "Регистрации"), el("p", { class: "cap" }, `${state.studio || allLabel()} · ${periodCaption(cd)}`),
+          chart({ kind: "line", labels: stepsDw.map(s => s.label), tipTitle: i => stepsDw[i].title, integer: true, aria: "Регистрации в кабинете",
+                  series: [{ name: "Регистрации", color: "--calls", values: stepsDw.map(regAt), fill: true }] })),
+        el("div", { class: "card" }, el("h2", {}, "С карточкой среди пользователей"), el("p", { class: "cap" }, `по сети · ${periodCaption(cd)} · на конец дня или недели`),
+          chart({ kind: "line", labels: stepsDw.map(s => s.label), tipTitle: i => stepsDw[i].title, yMax: 100, fmt: v => `${ruNum(v)}%`,
+                  aria: "Пользователи кабинета с действующей карточкой рекомендаций, % от зарегистрированных",
+                  series: [{ name: "С карточкой", color: "--primary", values: stepsDw.map(s => { const a = acc(s); return a && a.accounts ? pct(a.with_card, a.accounts) : null; }),
+                             detail: stepsDw.map(s => { const a = acc(s); return a ? `${a.with_card} из ${a.accounts}` : null; }) }] }))));
+      body.append(el("div", { class: "card" }, el("h2", {}, "Активные в кабинете"),
+        el("p", { class: "cap" }, `по сети · разные клиенты за ${grain === "day" ? "день" : grain === "week" ? "неделю" : "месяц"}`),
+        chart({ kind: "line", labels: actSteps.map(s => s.label), tipTitle: i => actSteps[i].title, integer: true, aria: "Активные клиенты кабинета",
+                series: [{ name: "Активные", color: "--accent", values: actSteps.map(actAt), fill: true }] })));
+
+      if (!state.studio && DATA.studios.length > 1) {
+        const rows = DATA.studios.map(s => {
+          const sx = lkTotals(days, s);
+          return sx.visits ? el("tr", { class: "click", onclick: () => setStudio(s) }, el("td", {}, s), lkRegCells(sx)) : null;
+        }).filter(Boolean);
+        if (rows.length) {
+          rows.push(el("tr", { class: "total" }, el("td", {}, allLabel()), lkRegCells(t)));
+          const tbl = table(["Студия", "Пришли", "Уже в кабинете", "Зарегистрировались", "Регистрации", "Всего в кабинете"], rows);
+          body.append(el("div", { class: "card" },
+            el("div", { class: "card-head" }, el("h2", {}, "По студиям"), dlButton("регистрации-по-студиям.csv", () => tbl)),
+            el("p", { class: "cap" }, `${periodCaption(days)} · «Регистрации» — от тех, кого в кабинете ещё не было`), tbl));
+        }
+      } else if (state.studio) {
+        body.append(el("div", { class: "card" }, el("h2", {}, state.studio),
+          table(["Студия", "Пришли", "Уже в кабинете", "Зарегистрировались", "Регистрации", "Всего в кабинете"], [el("tr", {}, el("td", {}, state.studio), lkRegCells(t))])));
+      }
+    };
+    draw();
+  }));
 
   const pending = Object.entries(lk.pending || {}).filter(([s]) => !state.studio || s === state.studio);
   if (pending.length) root.append(el("div", { class: "note-box" },
     `Визиты из YClients ещё догружаются: ${pending.map(([s, ds]) => `${s} — ${ds.length} ${plural(ds.length, "день", "дня", "дней")}`).join(", ")}. ` +
     "За эти дни «пришли» пока неполные — цифры появятся со следующим обновлением."));
   root.append(el("div", { class: "note-box" },
-    "«Пришли» — разные клиенты с визитом «клиент пришёл» в YClients за день. «Карточка на визите» — эксперт заполнил карточку " +
-    `рекомендаций к визиту этого дня. «С карточкой» — у клиента есть карточка с этого или прошлого визита не старше ${lk.with_card_days || 120} дней: ` +
-    "клиенту посреди курса новую карточку обычно не заполняют. По экспертам — сотрудник записи; клиент, который за день был у двух сотрудников, " +
-    "засчитан каждому. Регистрации и активные — личный кабинет клиентов; оценки визитов из кабинета — ещё и в разделе «Отзывы»."));
+    "«Пришли» — разные клиенты с визитом «клиент пришёл» в YClients. «Уже с карточкой» — у клиента была карточка рекомендаций " +
+    `с прошлого визита не старше ${lk.with_card_days || 120} дней: новую ему не заполняют. «Заполнение» — у кого карточки не было и к этому визиту её ` +
+    "заполнили (в том числе позже — цифры прошлых дней уточняются). «Клиенты с карточкой» и «Регистрации за период» — от разных клиентов за период. " +
+    "Регистрации по студии — по первой карточке клиента в YClients, «Уже в кабинете» и «Зарегистрировались» — пришедшие до и после визита. " +
+    "По экспертам — сотрудник записи; клиент, который был у двух сотрудников, засчитан каждому. Оценки визитов из кабинета — в разделе «Отзывы»."));
 }
 
 // ── Каркас ─────────────────────────────────────────────────────────────────
