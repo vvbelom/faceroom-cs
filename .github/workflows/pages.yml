@@ -25,13 +25,30 @@ name: Публикация страницы
 # уходили мимо реальной папки сайта.
 # Коллега поправила директорию в панели хостинга 07.10.2026 — обычная
 # перезапись файлов работает штатно, как и на соседнем face-room.ru/rating/.
+#
+# 09.12.2026 — выкладка стала устойчивее. С 05.11 было девять красных запусков, и
+# восемь из них — сбои на стороне GitHub в шаге deploy-pages: через полсекунды после
+# загрузки он не находил только что загруженный архив страницы («No artifacts named
+# "github-pages" were found», 7 раз) либо получал от GitHub ошибку 500 (1 раз).
+# 26.11 так упали оба запуска за день, и страница сутки простояла без новых данных.
+# (Девятый сбой другой: 27.11 хостинг не принял файл — «Exceeded storage allocation».)
+#   * У выкладки теперь три попытки: вторая через 30 секунд, третья ещё через 90.
+#   * Подстраховка по расписанию выкладывает, только если страница устарела — после
+#     последней успешной публикации изменились main или данные. GitHub запускает
+#     расписание не в 11:00 МСК, а с опозданием на 4–13 часов (так с сентября), и к
+#     этому времени страница почти всегда уже выложена по сигналу data-updated.
 
 on:
   push:
     branches: [main]
   repository_dispatch:
     types: [data-updated]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      only_if_stale:
+        description: "Выложить, только если страница устарела (как подстраховка по расписанию)"
+        type: boolean
+        default: false
   schedule:
     - cron: "0 8 * * *"      # 11:00 МСК — подстраховка, если сигнал не дошёл
 
@@ -45,12 +62,55 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Нужна ли выкладка. Работает только для подстраховки по расписанию и ручного
+  # запуска с галочкой only_if_stale; push, сигнал data-updated и обычный ручной
+  # запуск выкладывают всегда (эта задача у них пропускается).
+  # Страница актуальна, если последняя полностью успешная публикация (Pages и FTP)
+  # шла с нынешним коммитом main и началась позже последнего обновления ветки data.
+  # При любой неясности — GitHub не ответил, успешных публикаций нет — выкладываем.
+  check:
+    if: github.event_name == 'schedule' || github.event.inputs.only_if_stale == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      skip: ${{ steps.fresh.outputs.skip }}
+    steps:
+      - name: Нужна ли выкладка
+        id: fresh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          last=$(gh run list --workflow pages.yml --status success --limit 1 --json headSha,createdAt --jq '.[0] | select(.) | .headSha + " " + .createdAt' || true)
+          main=$(gh api "repos/$GH_REPO/commits/main" --jq '.sha' || true)
+          data=$(gh api "repos/$GH_REPO/commits/data" --jq '.commit.committer.date' || true)
+          echo "последняя успешная публикация (коммит main, начало): ${last:-нет}"
+          echo "main сейчас: ${main:-не прочитан}"
+          echo "ветка data обновлена: ${data:-не прочитано}"
+          sha='^[0-9a-f]{40}$'
+          ts='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          last_sha=${last%% *}
+          last_at=${last##* }
+          if [[ "$main" =~ $sha && "$last_sha" == "$main" && "$last_at" =~ $ts && "$data" =~ $ts && "$last_at" > "$data" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Страница актуальна: после публикации $last_at ни main, ни данные не менялись — повторная выкладка не нужна."
+          else
+            echo "::notice::После последней успешной публикации есть изменения (или сравнить не удалось) — выкладываю."
+          fi
+
   deploy:
+    needs: check
+    # Без !cancelled() задача пропускалась бы всякий раз, когда пропущена check.
+    if: ${{ !cancelled() && needs.check.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url || steps.deployment_retry2.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,7 +132,31 @@ jobs:
         with:
           path: site
 
+      # У выкладки три попытки — см. заметку 09.12.2026 в начале файла. outcome — итог
+      # шага до continue-on-error: «failure», даже когда задача после сбоя идёт дальше.
       - id: deployment
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+
+      - name: Первая попытка выкладки не удалась — ждём 30 секунд
+        if: steps.deployment.outcome == 'failure'
+        run: |
+          echo "::warning::deploy-pages не выложил страницу с первой попытки (сбой на стороне GitHub) — повторяю через 30 секунд."
+          sleep 30
+
+      - id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+
+      - name: Вторая попытка не удалась — ждём 90 секунд
+        if: steps.deployment_retry.outcome == 'failure'
+        run: |
+          echo "::warning::Вторая попытка выкладки тоже не удалась — последняя через 90 секунд."
+          sleep 90
+
+      - id: deployment_retry2
+        if: steps.deployment_retry.outcome == 'failure'
         uses: actions/deploy-pages@v4
 
       - name: Продублировать index.html как index.php (для Bitrix)
