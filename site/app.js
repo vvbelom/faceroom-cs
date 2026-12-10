@@ -1704,10 +1704,18 @@ function viewAdmins(root) {
 // неделю или месяц (готовыми числами из кабинета: сложить дни нельзя).
 const lkData = () => DATA.lk || null;
 const LK_EXPERTS_PAGE = 30;
+// Города, где работает кабинет, кроме сети управляющих (DATA.lk.regions; заказчица, 10.12.2026: «на странице ЛК
+// добавить остальные города, где есть ЛК»). Они есть только в этом разделе: в общий список студий (DATA.studios) и в
+// остальные разделы страницы не входят. «Вся сеть» — по-прежнему студии управляющих, вместе с городами — «Сеть и города».
+const lkRegions = () => ((lkData() && lkData().regions) || []).filter(s => !DATA.studios.includes(s));
+const lkStudios = () => [...DATA.studios, ...lkRegions()];
+const lkAllLabel = () => (lkRegions().length ? "Сеть и города" : allLabel());
 
 // Сумма по дням: пришли, карточка на визите, уже была карточка, заполнили (у кого не было), с карточкой,
 // зарегистрированы до визита и после; по экспертам — то же и клиенты без карточки (кому дозаполнить).
+// studio — название студии, список названий (итог по нескольким студиям) или пусто — все студии раздела.
 function lkTotals(days, studio = state.studio) {
+  const among = Array.isArray(studio) ? studio : null;
   const t = { visits: 0, cards: 0, had: 0, filled: 0, withCard: 0, regBefore: 0, regAfter: 0, regs: 0, daysWithData: 0, experts: new Map() };
   for (const day of days) {
     const snap = (lkData().days || {})[day];
@@ -1715,7 +1723,7 @@ function lkTotals(days, studio = state.studio) {
     t.daysWithData++;
     if (!studio) t.regs += snap.registrations || 0;       // по сети — и те, кого нет в YClients
     for (const [name, r] of Object.entries(snap.studios || {})) {
-      if (studio && name !== studio) continue;
+      if (among ? !among.includes(name) : (studio && name !== studio)) continue;
       t.visits += r.visits || 0; t.cards += r.cards || 0; t.withCard += r.with_card || 0;
       t.had += r.had || 0; t.filled += r.filled || 0; t.regBefore += r.reg_before || 0; t.regAfter += r.reg_after || 0;
       if (studio) t.regs += r.registrations || 0;
@@ -1786,6 +1794,20 @@ function lkRegCells(t) {
     el("td", { "data-l": "Всего в кабинете" }, frac(t.regBefore + t.regAfter, t.visits))];
 }
 
+// Строки таблиц «По студиям»: студии сети управляющих, затем города. Между ними — итог сети («Вся сеть»), чтобы он
+// оставался сравнимым с другими разделами и с прошлыми месяцами; общий итог со всеми городами — последней строкой.
+function lkStudioRows(days, cells) {
+  const row = s => {
+    const sx = lkTotals(days, s);
+    return sx.visits ? el("tr", { class: "click", onclick: () => setStudio(s) }, el("td", {}, s), cells(sx)) : null;
+  };
+  const network = DATA.studios.map(row).filter(Boolean);
+  const regions = lkRegions().map(row).filter(Boolean);
+  if (!regions.length) return network;
+  const sub = network.length ? [el("tr", { class: "total" }, el("td", {}, allLabel()), cells(lkTotals(days, DATA.studios)))] : [];
+  return [...network, ...sub, ...regions];
+}
+
 // Раскрывающийся блок раздела (по умолчанию свёрнут; заказчица, 01.12: «ниже разворачивающиеся дашборды»)
 function lkFold(id, title, sub, build) {
   const body = el("div", { class: "fold-body" });
@@ -1829,7 +1851,7 @@ function viewLk(root) {
   const b = lkBucket(days), bb = lkBucket(before);
   const active = lkActive(days), activeBefore = lkActive(before);
   const tot = lk.totals || {};
-  const where = state.studio ? "в студии" : "по сети";
+  const where = state.studio ? "в студии" : (lkRegions().length ? "по сети и городам" : "по сети");
   const regs = state.studio ? t.regs : (b ? b.regs : t.regs);
   const regsBefore = state.studio ? tb.regs : (bb ? bb.regs : tb.regs);
 
@@ -1853,7 +1875,7 @@ function viewLk(root) {
            sub: t.expected ? `${t.filled} из ${t.expected} — у кого карточки ещё не было` : "нет данных",
            delta: { now: pct(t.filled, t.expected), before: tb.expected ? pct(tb.filled, tb.expected) : null, unit: "pp", better: "up", label } })));
 
-  const cap = `${state.studio || allLabel()} · ${periodCaption(days)}`;
+  const cap = `${state.studio || lkAllLabel()} · ${periodCaption(days)}`;
 
   // ── Карточки рекомендаций
   root.append(lkFold("cards", "Карточки рекомендаций", "заполнение по дням и неделям, по студиям и экспертам", body => {
@@ -1863,20 +1885,17 @@ function viewLk(root) {
       const steps = lkSteps(chartDays(), grain);
       const st = steps.map(s => lkTotals(s.days));
       body.append(el("div", { class: "card" }, el("h2", {}, "Заполнение карточек, %"),
-        el("p", { class: "cap" }, `${state.studio || allLabel()} · ${periodCaption(chartDays())} · от клиентов, у кого карточки ещё не было`),
+        el("p", { class: "cap" }, `${state.studio || lkAllLabel()} · ${periodCaption(chartDays())} · от клиентов, у кого карточки ещё не было`),
         lkGrainSeg(["day", "week"], draw),
         chart({ kind: "line", labels: steps.map(s => s.label), tipTitle: i => steps[i].title, yMax: 100, fmt: v => `${ruNum(v)}%`,
                 aria: "Заполнение карточек рекомендаций и доля клиентов с карточкой",
                 series: [{ name: "Заполнение", color: "--messages", values: st.map(x => (x.expected ? pct(x.filled, x.expected) : null)), detail: st.map(x => (x.expected ? `${x.filled} из ${x.expected}` : null)) },
                          { name: "Всего с карточкой", color: "--primary", values: st.map(x => (x.visits ? pct(x.had + x.filled, x.visits) : null)), detail: st.map(x => (x.visits ? `${x.had + x.filled} из ${x.visits}` : null)), dash: true }] })));
 
-      if (!state.studio && DATA.studios.length > 1) {
-        const rows = DATA.studios.map(s => {
-          const sx = lkTotals(days, s);
-          return sx.visits ? el("tr", { class: "click", onclick: () => setStudio(s) }, el("td", {}, s), lkCardCells(sx)) : null;
-        }).filter(Boolean);
+      if (!state.studio && lkStudios().length > 1) {
+        const rows = lkStudioRows(days, lkCardCells);
         if (rows.length) {
-          rows.push(el("tr", { class: "total" }, el("td", {}, allLabel()), lkCardCells(t)));
+          rows.push(el("tr", { class: "total" }, el("td", {}, lkAllLabel()), lkCardCells(t)));
           const tbl = table(["Студия", "Пришли", "Уже с карточкой", "Заполнили на визите", "Заполнение", "Всего с карточкой"], rows);
           body.append(el("div", { class: "card" },
             el("div", { class: "card-head" }, el("h2", {}, "По студиям"), dlButton("карточки-по-студиям.csv", () => tbl)),
@@ -1932,7 +1951,7 @@ function viewLk(root) {
       const actAt = s => ((lk.active || {})[grain] || {})[grain === "day" ? s.key : s.key] ?? null;
       body.append(lkGrainSeg(["day", "week", "month"], draw));
       body.append(el("div", { class: "grid2" },
-        el("div", { class: "card" }, el("h2", {}, "Регистрации"), el("p", { class: "cap" }, `${state.studio || allLabel()} · ${periodCaption(cd)}`),
+        el("div", { class: "card" }, el("h2", {}, "Регистрации"), el("p", { class: "cap" }, `${state.studio || lkAllLabel()} · ${periodCaption(cd)}`),
           chart({ kind: "line", labels: stepsDw.map(s => s.label), tipTitle: i => stepsDw[i].title, integer: true, aria: "Регистрации в кабинете",
                   series: [{ name: "Регистрации", color: "--calls", values: stepsDw.map(regAt), fill: true }] })),
         el("div", { class: "card" }, el("h2", {}, "С карточкой среди пользователей"), el("p", { class: "cap" }, `по сети · ${periodCaption(cd)} · на конец дня или недели`),
@@ -1945,13 +1964,10 @@ function viewLk(root) {
         chart({ kind: "line", labels: actSteps.map(s => s.label), tipTitle: i => actSteps[i].title, integer: true, aria: "Активные клиенты кабинета",
                 series: [{ name: "Активные", color: "--accent", values: actSteps.map(actAt), fill: true }] })));
 
-      if (!state.studio && DATA.studios.length > 1) {
-        const rows = DATA.studios.map(s => {
-          const sx = lkTotals(days, s);
-          return sx.visits ? el("tr", { class: "click", onclick: () => setStudio(s) }, el("td", {}, s), lkRegCells(sx)) : null;
-        }).filter(Boolean);
+      if (!state.studio && lkStudios().length > 1) {
+        const rows = lkStudioRows(days, lkRegCells);
         if (rows.length) {
-          rows.push(el("tr", { class: "total" }, el("td", {}, allLabel()), lkRegCells(t)));
+          rows.push(el("tr", { class: "total" }, el("td", {}, lkAllLabel()), lkRegCells(t)));
           const tbl = table(["Студия", "Пришли", "Уже в кабинете", "Зарегистрировались", "Регистрации", "Всего в кабинете"], rows);
           body.append(el("div", { class: "card" },
             el("div", { class: "card-head" }, el("h2", {}, "По студиям"), dlButton("регистрации-по-студиям.csv", () => tbl)),
@@ -1988,6 +2004,8 @@ const TABS = [
 ];
 const tabsOn = () => TABS.filter(t => !t.when || t.when());
 
+// Студии раздела: общий список, а в «Личном кабинете» — ещё и города, где работает кабинет.
+const studiosOf = tab => (tab === "lk" && lkData() ? lkStudios() : DATA.studios);
 function setStudio(s) { state.studio = s; save(); render(); window.scrollTo({ top: 0, behavior: "smooth" }); }
 function save() {
   try { localStorage.setItem("fr-cs-view", JSON.stringify({ tab: state.tab, studio: state.studio, period: state.period,
@@ -1998,7 +2016,7 @@ function restore() {
   try {
     const v = JSON.parse(localStorage.getItem("fr-cs-view") || "{}");
     if (tabsOn().some(t => t.id === v.tab)) state.tab = v.tab;
-    if (!v.studio || DATA.studios.includes(v.studio)) state.studio = v.studio || "";
+    if (!v.studio || studiosOf(state.tab).includes(v.studio)) state.studio = v.studio || "";
     if (PERIODS.some(p => p.id === v.period) || dataMonths().includes(monthOf(v.period))) state.period = v.period;
     if (v.reviewsKind === "chat" || v.reviewsKind === "public" || v.reviewsKind === "all"
         || (v.reviewsKind === "lk" && lkData())) state.reviewsKind = v.reviewsKind;
@@ -2008,9 +2026,11 @@ function restore() {
 function renderFilters() {
   const f = $("#filters");
   f.textContent = "";
+  const regions = state.tab === "lk" && lkData() ? lkRegions() : [];
   const sel = el("select", { "aria-label": "Студия" },
-    el("option", { value: "" }, allLabel()),
-    DATA.studios.map(s => el("option", { value: s, selected: s === state.studio }, s)));
+    el("option", { value: "" }, regions.length ? lkAllLabel() : allLabel()),
+    DATA.studios.map(s => el("option", { value: s, selected: s === state.studio }, s)),
+    regions.length ? el("optgroup", { label: "Другие города" }, regions.map(s => el("option", { value: s, selected: s === state.studio }, s))) : null);
   sel.addEventListener("change", () => setStudio(sel.value));
   if (DATA.studios.length > 1) f.append(sel);    // у клиники одна «студия» — выбирать нечего
   f.append(el("div", { class: "seg", role: "group", "aria-label": "Период" },
@@ -2044,6 +2064,8 @@ function renderContent() {
 
 function render() {
   if (!tabsOn().some(t => t.id === state.tab)) state.tab = tabsOn()[0].id;   // раздела нет в этих данных
+  // Студия города выбрана в «Личном кабинете», а раздел уже другой — там её нет
+  if (state.studio && !studiosOf(state.tab).includes(state.studio)) { state.studio = ""; save(); }
   renderTabs(); renderFilters(); renderContent();
 }
 
