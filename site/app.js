@@ -13,6 +13,7 @@ let DATA = null;
 // набор разделов приходят в самих данных (payload.org из cs_dashboard/build_data.py),
 // поэтому app.js у обеих страниц один и тот же.
 const ORG_DEFAULT = { id: "faceroom", name: "FaceRoom", all_label: "Вся сеть", doworks: true,
+                      doworks_by: "управляющими",
                       reviews_sources: "YClients и площадки (Яндекс Карты, 2ГИС и др.)" };
 const org = () => Object.assign({}, ORG_DEFAULT, (DATA && DATA.org) || {});
 const allLabel = () => org().all_label;
@@ -72,6 +73,16 @@ const YCLIENTS_GROUP = "187230";
 // «⋮ → Не ошибка»: пишет в doworks_write (Yandex Cloud Function, репозиторий
 // wahelp-daily-bot/cs_dashboard/) — статья с инструкцией по деплою там же.
 const DOWORKS_URL = "https://functions.yandexcloud.net/d4ea62enn93ncfu2t2rl";
+// Чем страница подтверждает право отмечать. FaceRoom — паролем управляющих (он же
+// открывает страницу). Клиника METOD iki — токеном из своих расшифрованных данных
+// (payload.org.doworks_token): её пароль в функцию отметок не заводили. Поле org
+// говорит функции, чьи это отметки, — они хранятся раздельно.
+function doworksAuth() {
+  let password = "";
+  try { password = sessionStorage.getItem("fr-cs") || ""; } catch (e) { /* ничего */ }
+  const o = org();
+  return o.doworks_token ? { org: o.id, token: o.doworks_token } : { org: o.id, password };
+}
 function externalPhoneLink(ch, raw) {
   const d = String(raw || "").replace(/\D/g, "");
   if (!d) return null;
@@ -909,11 +920,9 @@ function openNoteForm(btn, n, ctx) {
     if (!manager) { err.textContent = "Укажите имя"; return; }
     if (!comment) { err.textContent = "Комментарий обязателен"; return; }
     err.textContent = ""; submitBtn.disabled = true; submitBtn.textContent = "Отправляю…";
-    let password = "";
-    try { password = sessionStorage.getItem("fr-cs") || ""; } catch (e) { /* ничего */ }
     try {
       const resp = await fetch(DOWORKS_URL, { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password, manager, comment, source: { channel: ctx.channel, day: ctx.day,
+        body: JSON.stringify({ ...doworksAuth(), manager, comment, source: { channel: ctx.channel, day: ctx.day,
           studio: ctx.studio, phone: ctx.phone || "", name: ctx.name || "", note: noteSummary(n) } }) });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || data.status !== "ok") throw new Error(data.message || `Ошибка ${resp.status}`);
@@ -948,7 +957,7 @@ function noteIndicator(n, ctx) {
 // (обычно одно, иногда несколько) — без видимого разделителя с соседней
 // колонкой, будто просто продолжение таблицы.
 function noteColumn(notes, ctx) {
-  if (!org().doworks) return el("td", { "data-l": "", class: "note-col" });   // без «не ошибка» у клиники
+  if (!org().doworks) return el("td", { "data-l": "", class: "note-col" });   // у организации нет «Доработок»
   return el("td", { "data-l": "", class: "note-col" }, notes.map(n => noteIndicator(n, ctx)));
 }
 
@@ -2081,11 +2090,9 @@ function doworksResolveAction(r, onRemoved) {
                              "aria-label": "Отметить выполненным" }, "✓");
   btn.onclick = async () => {
     btn.disabled = true;
-    let password = "";
-    try { password = sessionStorage.getItem("fr-cs") || ""; } catch (e) { /* ничего */ }
     try {
       const resp = await fetch(DOWORKS_URL, { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "resolve", password, id: r.id, day: r.marked_at.slice(0, 10) }) });
+        body: JSON.stringify({ ...doworksAuth(), action: "resolve", id: r.id, day: r.marked_at.slice(0, 10) }) });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || data.status !== "ok") throw new Error(data.message || `Ошибка ${resp.status}`);
       // Короткая зелёная пауза перед исчезновением — иначе непонятно, сработал
@@ -2111,7 +2118,7 @@ function doworksPanel() {
     el("div", { class: "modal modal-wide" },
       el("div", { class: "modal-head" }, el("h2", {}, "Доработки"),
         el("button", { class: "icon-btn", type: "button", "aria-label": "Закрыть", onclick: close }, "✕")),
-      el("p", { class: "cap" }, "Замечания, отмеченные управляющими как «не ошибка». «Выполнено» — когда разобрались, уйдёт из списка."),
+      el("p", { class: "cap" }, `Замечания, отмеченные ${org().doworks_by} как «не ошибка». «Выполнено» — когда разобрались, уйдёт из списка.`),
       el("div", { class: "tools" }, chips),
       el("div", { class: "modal-body" }, body)));
 
@@ -2158,7 +2165,7 @@ function doworksPanel() {
 function renderDoworksButton() {
   const btn = $("#doworks-btn");
   const n = (DATA.doworks || []).length;
-  btn.hidden = !org().doworks;                   // «Пчёлка» — только у FaceRoom
+  btn.hidden = !org().doworks;                   // есть ли «Пчёлка» — решают данные (payload.org.doworks)
   if (btn.hidden) return;
   btn.title = n ? `Доработки (${n})` : "Доработки";
   btn.onclick = doworksPanel;
