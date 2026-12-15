@@ -82,6 +82,36 @@ img.logo { height: 28px; width: auto; display: block; filter: var(--logo-filter)
 #gateMsg { font-size: 13px; min-height: 18px; margin-top: 10px; color: var(--muted); }
 #gateMsg.err { color: var(--bad-ink); }
 
+.funnel-fields { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 14px; }
+.funnel-range { margin-bottom: 14px; }
+.funnel-fields label { display: grid; gap: 4px; color: var(--ink-2); font-size: 13px; font-weight: 500; }
+.funnel-fields input {
+  min-width: 0; max-width: 100%; padding: 7px 10px; font: inherit; color: var(--ink);
+  border: 1px solid var(--axis); border-radius: 9px; background: var(--card-2);
+}
+.funnel-fields input[type="number"] { width: 7rem; }
+.funnel-fields .icon-btn, .funnel-submit { min-height: 34px; }
+.funnel-card > .section-title { margin: 0 0 10px; }
+.funnel-loss-overview { margin: 0 0 12px; color: var(--ink-2); }
+.funnel-loss tbody th { color: var(--ink); text-transform: none; font-size: 13px; letter-spacing: normal; }
+.funnel-loss .total { background: var(--card-2); }
+.funnel-cases { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.funnel-cases summary { cursor: pointer; color: var(--accent-ink); font-weight: 600; }
+.funnel-cases ol { max-height: 28rem; overflow: auto; margin: 10px 0 2px; padding: 0; list-style: none; }
+.funnel-cases li { padding: 10px; border-bottom: 1px solid var(--line); }
+.funnel-case-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.funnel-case-head time, .funnel-cases .cm { font-size: 13px; color: var(--ink-2); }
+.funnel-cases a { color: var(--accent-ink); font-size: 13px; }
+.funnel-note { margin: 8px 0; color: var(--ink-2); font-size: 13px; }
+.funnel-note:empty { display: none; }
+.funnel-error { color: var(--bad-ink); font-size: 13px; }
+.funnel-editor > summary, .funnel-reason-inputs > summary { cursor: pointer; font-weight: 650; }
+.funnel-form { margin-top: 12px; }
+.funnel-reason-inputs { margin: 12px 0; }
+.funnel-reason-inputs > .funnel-fields { margin-top: 8px; }
+.funnel-submit { background: var(--ink); color: var(--card); }
+.funnel-backup { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+
 /* ── Шапка, разделы, фильтры ──────────────────────────────────────────── */
 .top { display: flex; align-items: center; gap: 14px; margin-bottom: 18px; }
 .top .title { font-weight: 700; font-size: 15px; }

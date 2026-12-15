@@ -19,7 +19,9 @@ const org = () => Object.assign({}, ORG_DEFAULT, (DATA && DATA.org) || {});
 const allLabel = () => org().all_label;
 const state = { tab: "calls", studio: "", period: "cur_week", query: "",
                 tagFilter: { calls: new Set(), messages: new Set() }, listFilter: {}, reviewsKind: "public", admin: "",
-                dynSlice: { messages: "day", calls: "day" } };
+                dynSlice: { messages: "day", calls: "day" },
+                // «Конверсии» клиники: режим (contacts — по обращениям, people — по клиентам), канал, группа
+                funnelMode: "contacts", funnelChannel: "", funnelGroup: "" };
 
 // ── Мелочи ─────────────────────────────────────────────────────────────────
 const $ = sel => document.querySelector(sel);
@@ -627,7 +629,10 @@ const REASONS = { service: "уточняли по своей записи", conf
                   late: "предупреждали об опоздании", feedback: "отвечали на запрос впечатлений",
                   not_client: "писали не клиенты", other: "обращались не по услугам",
                   has_booking: "уже были записаны", reschedule: "переносили запись",
-                  mailing: "отвечали на рассылку", certificate: "про сертификаты, абонементы, депозит" };
+                  mailing: "отвечали на рассылку", certificate: "про сертификаты, абонементы, депозит",
+                  // только в воронке клиники по людям (список обращений, DATA.leads)
+                  non_client: "звонили не клиенты", rescheduled: "переносили запись (по YClients)",
+                  unknown: "причина не восстановлена" };
 const CH_COLOR = { calls: "--calls", messages: "--messages" };
 
 function reasonsText(t) {
@@ -791,6 +796,7 @@ function peopleRows(ch, days) {
       for (const u of cv.unbooked || []) {
         const r = row(u.phone, u.name);
         r.tags.add("unbooked");
+        if (u.reason) (r.outcomes ||= new Set()).add(u.reason);
         if (u.primary) r.tags.add("primary");
         if (u.note) r.notes.push(u.note);
       }
@@ -2165,9 +2171,645 @@ function viewDynamics(root) {
 
 // ── Каркас ─────────────────────────────────────────────────────────────────
 // when — раздел есть не у всех: «Личный кабинет» — только когда в данных есть кабинет (у FaceRoom).
+const INSTAGRAM_STORAGE = "metod-cs-instagram-v1";
+const FUNNEL_FIELDS = [["contacts", "Обращения"], ["leads", "Лиды"], ["bookings", "Записи"]];
+const FUNNEL_REASONS = [
+  ["pending", "В работе"], ["schedule", "Не подошло время"], ["price", "Не устроила цена"],
+  ["thinking", "Клиент взял время подумать"],
+  ["customerSilent", "Клиент перестал отвечать"], ["teamSilent", "Администратор не вернулся к диалогу"],
+  ["declined", "Другая причина отказа"], ["unknown", "Причина неизвестна после проверки"],
+];
+let funnelRange = null;
+const funnelDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+  Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+const funnelRangeValid = ({ from, to }) => funnelDate(from) && funnelDate(to) && from <= to;
+const funnelOverlap = (a, b) => a.from <= b.to && b.from <= a.to;
+const funnelSameRange = (a, b) => a.from === b.from && a.to === b.to;
+const funnelRangeLabel = ({ from, to }) => from === to ? from : `${from} — ${to}`;
+
+function instagramFigures(input) {
+  const counts = Object.fromEntries(FUNNEL_FIELDS.map(([key]) => [key, input[key] ?? null]));
+  const reasons = Object.fromEntries(FUNNEL_REASONS.map(([key]) => [key, input.reasons?.[key] ?? 0]));
+  const stages = Object.values(counts).filter(n => n !== null);
+  if (!stages.length) throw new Error("Укажите хотя бы один показатель.");
+  if ([...stages, ...Object.values(reasons)].some(n => !Number.isSafeInteger(n) || n < 0 || n > 10000000)) {
+    throw new Error("Укажите целые числа от 0 до 10 000 000.");
+  }
+  if (stages.some((n, i) => i > 0 && n > stages[i - 1])) {
+    throw new Error("Число записей ≤ лидов, число лидов ≤ обращений.");
+  }
+  const classified = sum(Object.values(reasons));
+  if (classified && (counts.leads === null || counts.bookings === null || classified > counts.leads - counts.bookings)) {
+    throw new Error("Укажите лиды и записи. Сумма причин не должна превышать число лидов без записи.");
+  }
+  return { ...counts, reasons };
+}
+
+function mergeInstagram(base, changes) {
+  const next = [...base];
+  for (const { from, to, figures } of changes) {
+    const entry = { from, to, figures: instagramFigures(figures) };
+    if (!funnelRangeValid(entry)) throw new Error("Проверьте даты периода.");
+    if (next.some(other => funnelOverlap(entry, other) && !funnelSameRange(entry, other))) {
+      throw new Error("Периоды пересекаются. Выберите сохранённый период целиком или задайте другие даты.");
+    }
+    const index = next.findIndex(other => funnelSameRange(entry, other));
+    if (index < 0) next.push(entry);
+    else next[index] = entry;
+  }
+  return next.sort((a, b) => a.from.localeCompare(b.from));
+}
+
+function instagramEntries() {
+  return mergeInstagram([], JSON.parse(localStorage.getItem(INSTAGRAM_STORAGE) || "[]"));
+}
+
+function funnelSum(rows, key) {
+  const values = rows.map(r => r[key]).filter(n => n !== null);
+  return values.length ? sum(values) : null;
+}
+
+function funnelRate(rows, outcome, base) {
+  const paired = rows.filter(r => r[outcome] !== null && r[base] !== null);
+  return fmtPct(pct(funnelSum(paired, outcome), funnelSum(paired, base)));
+}
+
+function funnelInstagram(days, range, entries) {
+  const onlineDays = new Set();
+  const rows = [];
+  for (const day of days) {
+    for (const [studio, data] of Object.entries(DATA.conversion.instagram?.[day]?.studios || {})) {
+      if (state.studio && studio !== state.studio) continue;
+      try {
+        rows.push(instagramFigures(data));
+        onlineDays.add(day);
+      } catch { /* An incomplete collector row supplies no figures for this studio. */ }
+    }
+  }
+  const covered = new Set(onlineDays);
+  const manual = [];
+  let partial = false, overlap = false;
+  for (const entry of entries.filter(item => funnelOverlap(item, range))) {
+    if (entry.from < range.from || entry.to > range.to) { partial = true; continue; }
+    const entryDays = days.filter(day => entry.from <= day && day <= entry.to);
+    if (entryDays.some(day => onlineDays.has(day))) { overlap = true; continue; }
+    rows.push(entry.figures);
+    manual.push(entry);
+    entryDays.forEach(day => covered.add(day));
+  }
+  return { rows, onlineDays, covered, manual, partial, overlap };
+}
+
+function funnelInputs(range, entries, refresh) {
+  const editor = el("details", { class: "card funnel-editor" }, el("summary", {}, "Внести итоги Instagram Direct"));
+  const form = el("form", { class: "funnel-form" });
+  const status = el("p", { class: "funnel-note", role: "status" });
+  const setStatus = (message, error = false) => {
+    status.textContent = message;
+    status.classList.toggle("funnel-error", error);
+  };
+  const field = (label, attrs) => {
+    const input = el("input", attrs);
+    return [el("label", {}, label, input), input];
+  };
+  const date = label => field(label, { type: "date", required: true });
+  const count = label => field(label, { type: "number", min: 0, max: 10000000, step: 1, inputmode: "numeric" });
+  const [fromLabel, from] = date("С");
+  const [toLabel, to] = date("По");
+  const metrics = FUNNEL_FIELDS.map(([, label]) => count(label));
+  const reasons = FUNNEL_REASONS.map(([, label]) => count(label));
+  const saved = el("select", { "aria-label": "Сохранённые в браузере итоги" },
+    el("option", { value: "" }, "Сохранённые итоги"),
+    [...entries].reverse().map(entry => el("option", { value: entry.from }, funnelRangeLabel(entry))));
+  function fill(entry) {
+    from.value = entry.from;
+    to.value = entry.to;
+    metrics.forEach(([, input], i) => { input.value = entry.figures?.[FUNNEL_FIELDS[i][0]] ?? ""; });
+    reasons.forEach(([, input], i) => { input.value = entry.figures?.reasons?.[FUNNEL_REASONS[i][0]] || ""; });
+    saved.value = entry.figures ? entry.from : "";
+  }
+  fill(entries.find(entry => funnelSameRange(entry, range)) || range);
+  saved.addEventListener("change", () => {
+    fill(entries.find(entry => entry.from === saved.value) || range);
+    setStatus("");
+  });
+  const read = ([, input]) => input.value === "" ? null : input.valueAsNumber;
+  function saveEntries(next, message, viewRange = range) {
+    localStorage.setItem(INSTAGRAM_STORAGE, JSON.stringify(next));
+    funnelRange = viewRange;
+    refresh();
+    const current = $(".funnel-editor");
+    current.open = true;
+    current.querySelector('[role="status"]').textContent = message;
+  }
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    const figures = Object.fromEntries(FUNNEL_FIELDS.map(([key], i) => [key, read(metrics[i])]));
+    figures.reasons = Object.fromEntries(FUNNEL_REASONS.map(([key], i) => [key, read(reasons[i])]));
+    const entry = { from: from.value, to: to.value, figures };
+    try { saveEntries(mergeInstagram(instagramEntries(), [entry]), "Итоги Instagram сохранены в этом браузере.", entry); }
+    catch (error) { setStatus(error.message, true); }
+  });
+  const download = el("button", { class: "icon-btn", type: "button", disabled: !entries.length }, "Скачать итоги Instagram");
+  download.addEventListener("click", () => {
+    const periods = entries.map(({ from, to, figures }) => ({ from, to, channels: { instagram: figures } }));
+    const url = URL.createObjectURL(new Blob([JSON.stringify({ version: 1, periods }, null, 2)], { type: "application/json" }));
+    el("a", { href: url, download: "metod-iki-instagram.json" }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  const file = el("input", { type: "file", accept: ".json,application/json" });
+  file.addEventListener("change", async () => {
+    try {
+      const source = file.files[0];
+      if (!source) return;
+      if (source.size > 2000000) throw new Error("Файл слишком большой.");
+      const backup = JSON.parse(await source.text());
+      if (backup.version !== 1 || !Array.isArray(backup.periods)) throw new Error("Выберите резервную копию воронки.");
+      const incoming = backup.periods.filter(item => item?.channels?.instagram)
+        .map(({ from, to, channels }) => ({ from, to, figures: channels.instagram }));
+      if (!incoming.length) throw new Error("В файле нет итогов Instagram.");
+      const current = instagramEntries();
+      const next = mergeInstagram(current, incoming);
+      if (incoming.some(item => current.some(other => funnelSameRange(item, other))) &&
+          !window.confirm("Заменить итоги Instagram за совпадающие периоды?")) return;
+      saveEntries(next, `Импортировано периодов Instagram: ${incoming.length}.`, incoming.at(-1));
+    } catch (error) { setStatus(error.message, true); }
+    finally { file.value = ""; }
+  });
+  form.append(
+    el("div", { class: "filters funnel-fields" }, fromLabel, toLabel, saved),
+    el("div", { class: "funnel-fields" }, metrics.map(([label]) => label)),
+    el("details", { class: "funnel-reason-inputs" }, el("summary", {}, "Причины незаписи"),
+      el("div", { class: "funnel-fields" }, reasons.map(([label]) => label))),
+    el("button", { class: "icon-btn funnel-submit", type: "submit" }, "Сохранить итоги"),
+  );
+  editor.append(el("p", { class: "funnel-note" },
+    "Ручной ввод сохраняется в этом браузере. Пустое поле означает, что показатель неизвестен. Если обращений не было, введите 0."),
+    form, el("div", { class: "funnel-fields funnel-backup" }, download, el("label", {}, "Импортировать итоги Instagram", file)), status);
+  return editor;
+}
+
+const outcomeLabels = new Map(FUNNEL_REASONS);
+
+// Use a recorded outcome first. For older payloads recognise only explicit
+// outcome statements. A question about price or available times is not a refusal.
+function leadOutcome(row) {
+  if (row.outcomes?.size) {
+    const [key] = row.outcomes;
+    return row.outcomes.size === 1 && outcomeLabels.has(key) ? key : null;
+  }
+  const found = new Set();
+  for (const note of row.notes.filter(n => typeof n === "string")) {
+    const text = note.toLowerCase().replace(/^разговор\s+\d+:\d+\s*[—–-]\s*/u, "").trim()
+      .replace(/^[«"]|[.!»"]+$/gu, "").trim();
+    if (/^(?:сравнивал[аи]? с другой клиникой,\s*)?(?:обещал[аи]? подумать|попросил[аи]? время подумать|я подумаю)$/u.test(text)) found.add("thinking");
+    if (/^(?:не (?:устроила|подошла) (?:цена|стоимость)|отказ(?:ался|алась)? из-за (?:цены|стоимости))$/u.test(text)) found.add("price");
+    if (/^(?:не подошло (?:предложенное )?время|не подошла (?:предложенная )?дата)$/u.test(text)) found.add("schedule");
+  }
+  return found.size === 1 ? [...found][0] : null;
+}
+
+function unbookedChannel(key, days, rows) {
+  const counts = Object.fromEntries(FUNNEL_REASONS.map(([reason]) => [reason, 0]));
+  const paired = rows.filter(r => r.leads != null && r.bookings != null);
+  const leads = funnelSum(paired, "leads");
+  const total = leads === null ? null : leads - funnelSum(paired, "bookings");
+  const cases = [];
+  if (key === "instagram") {
+    for (const r of paired) {
+      for (const [reason] of FUNNEL_REASONS) counts[reason] += r.reasons[reason] || 0;
+    }
+  } else {
+    const groups = new Map();
+    for (const row of peopleRows(key, days).rows) {
+      if (!row.tags.has("unbooked")) continue;
+      const id = JSON.stringify([row.day, row.studio]);
+      if (!groups.has(id)) groups.set(id, []);
+      groups.get(id).push(row);
+    }
+    for (const group of groups.values()) {
+      const { day, studio } = group[0];
+      const snapshot = DATA.conversion[key][day].studios[studio];
+      // When people and totals disagree, keep the aggregate and avoid assigning
+      // an outcome from an unidentified subset of that day's list.
+      if (group.length > snapshot.clients - snapshot.booked) continue;
+      for (const row of group) {
+        const reason = leadOutcome(row);
+        if (reason) counts[reason]++;
+        cases.push({ row, reason });
+      }
+    }
+  }
+  return { key, leads, total, counts, cases, unreviewed: total === null ? null : total - sum(Object.values(counts)) };
+}
+
+function unbookedDetails(channel, title) {
+  const details = el("details", { class: "funnel-cases" },
+    el("summary", {}, `${title} · обращения для разбора (${channel.cases.length})`));
+  let built = false;
+  details.addEventListener("toggle", () => {
+    if (!details.open || built) return;
+    built = true;
+    const list = el("ol", {});
+    for (const { row, reason } of channel.cases) {
+      const signal = row.tags.has("nocallback") ? "Есть пропущенный звонок без обратного звонка"
+        : row.tags.has("unanswered") ? "Есть сообщение без ответа администратора" : null;
+      list.append(el("li", {},
+        el("div", { class: "funnel-case-head" }, el("strong", {}, row.name || "Клиент"), el("time", { datetime: row.day }, row.day.split("-").reverse().join("."))),
+        el("div", {}, reason ? outcomeLabels.get(reason) : "Причина не указана"),
+        row.notes.length ? row.notes.map(noteNode) : el("div", { class: "cm" }, "Комментария к обращению нет."),
+        signal ? el("div", { class: "funnel-note" }, signal) : null,
+        externalPhoneLink(channel.key, row.phone)));
+    }
+    details.append(list);
+  });
+  return details;
+}
+
+function unbookedReport(channels, days) {
+  const reports = channels.map(ch => unbookedChannel(ch.key, days, ch.rows));
+  const known = reports.filter(r => r.total !== null);
+  const card = el("section", { class: "card funnel-card funnel-loss" },
+    el("h2", { class: "section-title" }, "Почему лиды не записались"));
+  if (!known.length) {
+    card.append(el("p", { class: "funnel-note" }, "За выбранный период нет данных о лидах и записях."));
+    return card;
+  }
+  const leads = sum(known.map(r => r.leads)), total = sum(known.map(r => r.total));
+  if (!total) {
+    card.append(el("p", {}, leads ? "Все лиды с известным исходом записались." : "За дни с данными лидов не было."));
+    return card;
+  }
+  const unreviewed = sum(known.map(r => r.unreviewed));
+  card.append(el("p", { class: "funnel-loss-overview" },
+    `Без записи · ${total} из ${leads} лидов. Причина или статус указаны у ${total - unreviewed}.`));
+  const makeRow = (label, getValue, cls) => el("tr", { class: cls },
+    el("th", { scope: "row" }, label), el("td", {}, sum(known.map(getValue))),
+    reports.map(r => el("td", {}, r.total === null ? "—" : getValue(r))));
+  const rows = FUNNEL_REASONS.filter(([key]) => known.some(r => r.counts[key] > 0))
+    .sort(([a], [b]) => sum(known.map(r => r.counts[b] - r.counts[a])))
+    .map(([key, label]) => makeRow(label, r => r.counts[key]));
+  rows.push(makeRow("Не разобрано", r => r.unreviewed), makeRow("Всего без записи", r => r.total, "total"));
+  card.append(table(["Причина или статус", "Всего", ...channels.map(ch => ch.title)], rows));
+  for (const [i, report] of reports.entries()) {
+    if (report.key === "instagram" || !report.total) continue;
+    if (report.cases.length) card.append(unbookedDetails(report, channels[i].title));
+    if (report.cases.length < report.total) card.append(el("p", { class: "funnel-note" },
+      `${channels[i].title} · по ${report.total - report.cases.length} из ${report.total} лидов без записи доступен только числовой итог.`));
+  }
+  return card;
+}
+
+// ── Воронка «по клиентам» (ТЗ клиники 15.12.2026) ──────────────────────────────
+// Данные — DATA.leads (cs_dashboard/leads.py в репозитории ботов): люди, их обращения
+// (из списков срезов конверсии) и записи YClients из окна после обращения. Период на
+// странице выбирают любой, поэтому людей за него склеивает страница — функции ниже.
+// Они без DOM: их проверяет tests/leads-funnel.test.js (node tests/leads-funnel.test.js).
+// ── расчёт по клиентам: начало ──
+const LEADS_NON_CLIENT = new Set(["non_client", "not_client"]);
+// В итоги «по обращениям» (лиды + «Не считали», как в цифрах срезов) не входят не
+// клиенты звонков и переносы, найденные по YClients или переписке.
+const LEADS_NOT_IN_TOTALS = new Set(["non_client", "rescheduled"]);
+const LEAD_GROUPS = [["new", "Новые"], ["existing", "Действующие"], ["unknown", "Статус неизвестен"]];
+const leadsData = () => (DATA && DATA.leads) || null;
+
+// Люди за период [from, to] (дни отчётов, оба включительно). У каждого: статус на
+// момент первого обращения в периоде, канал первого лида (нет лида — первого
+// обращения), записи из окна после его лидов, пришёл ли, впереди ли приём.
+function leadsPeople(L, from, to, today) {
+  const by = new Map();
+  for (const c of L.contacts) {
+    if (c.d < from || c.d > to) continue;
+    if (!by.has(c.p)) by.set(c.p, []);
+    by.get(c.p).push(c);
+  }
+  const out = [];
+  for (const [p, list] of by) {
+    // Не клиенты (поставщики, реклама) не «обращались» — ни в числе людей, ни в лидах
+    const cs = list.filter(c => !LEADS_NON_CLIENT.has(c.r)).sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+    if (!cs.length) continue;
+    const person = L.people[p];
+    const leads = cs.filter(c => c.l);
+    const first = cs[0];
+    // Визит, состоявшийся уже после обращения, клиента новым не делает «действующим»
+    const status = person.k === "u" || !person.h ? "unknown"
+      : person.fv && person.fv < first.at ? "existing" : "new";
+    const recs = [...new Set(leads.flatMap(c => c.rec || []))].sort((a, b) => a - b);
+    const booked = leads.length > 0 && (recs.length > 0 || leads.some(c => c.b));
+    const recList = recs.map(i => L.records[i]);
+    out.push({
+      p, person, anon: person.k === "u", status, contacts: cs, lead: leads.length > 0,
+      channel: (leads[0] || first).ch,
+      contactLeft: leads.length ? (leads.some(c => c.ct) ? 1 : 0) : null,
+      booked, recs,
+      came: booked && recList.some(r => r.a === 1 && !r.x),
+      future: booked && recList.some(r => r.f),
+      // Лид без записи, у которого ещё не прошли 7 дней: запись может появиться
+      windowOpen: leads.length > 0 && !booked && leads.some(c => addDays(c.d, L.window_days || 7) >= today),
+    });
+  }
+  return out.sort((a, b) => (a.contacts[0].at < b.contacts[0].at ? -1 : a.contacts[0].at > b.contacts[0].at ? 1 : 0));
+}
+
+// Сводка по людям: выручка и визиты — по разным записям (одна запись — один раз,
+// даже если к ней ведут обращения из соседних месяцев).
+function leadsTotals(rows, L) {
+  const t = { people: rows.length, leads: 0, contactKnown: 0, contactLeft: 0, booked: 0, came: 0, revenue: 0,
+              revenueUnknown: 0, records: 0, visits: 0, future: 0, windowOpen: 0, bookedNoRecord: 0 };
+  const seen = new Set();
+  for (const r of rows) {
+    if (r.lead) {
+      t.leads++;
+      if (r.contactLeft !== null) { t.contactKnown++; t.contactLeft += r.contactLeft; }
+    }
+    if (r.windowOpen) t.windowOpen++;
+    if (!r.booked) continue;
+    t.booked++;
+    if (r.came) t.came++;
+    if (r.future) t.future++;
+    if (!r.recs.length) t.bookedNoRecord++;
+    for (const i of r.recs) {
+      if (seen.has(i)) continue;
+      seen.add(i);
+      const rec = L.records[i];
+      t.records++;
+      if (rec.a === 1 && !rec.x) {
+        t.visits++;
+        if (rec.rev === null || rec.rev === undefined) t.revenueUnknown++;
+        else t.revenue += rec.rev;
+      }
+    }
+  }
+  return t;
+}
+
+// Разбивка по группам в режиме «по обращениям»: каждое обращение — в группе своего
+// человека (статус — на его первое обращение в периоде). Только дни со списком людей.
+function contactsByGroup(L, from, to, today, channel) {
+  const status = new Map(leadsPeople(L, from, to, today).map(r => [r.p, r.status]));
+  const g = Object.fromEntries(LEAD_GROUPS.map(([k]) => [k, { contacts: 0, leads: 0, bookings: 0 }]));
+  for (const c of L.contacts) {
+    if (c.d < from || c.d > to || (channel && c.ch !== channel) || LEADS_NOT_IN_TOTALS.has(c.r)) continue;
+    const acc = g[status.get(c.p) || "unknown"];
+    acc.contacts++;
+    if (c.l) { acc.leads++; if (c.b) acc.bookings++; }
+  }
+  return g;
+}
+
+// Дни, за которые есть список людей: ok — сходится с цифрами среза, partial — восстановлен частично
+function leadsCoverage(L, channel, days) {
+  const own = (L.days || {})[channel] || {};
+  const listed = days.filter(d => own[d]);
+  return { listed: listed.length, partial: listed.filter(d => own[d] !== "ok") };
+}
+// ── расчёт по клиентам: конец ──
+
+const FUNNEL_CHANNELS = [["calls", "Звонки"], ["messages", "Переписки в мессенджерах"], ["instagram", "Instagram Direct"]];
+const rub = n => `${n.toLocaleString("ru-RU")}\u00a0₽`;   // без переноса знака на новую строку
+const pctOf = (a, b) => fmtPct(pct(a, b));
+const endDot = t => (t.endsWith(".") ? t : `${t}.`);
+const leadGroupLabel = new Map(LEAD_GROUPS);
+
+function funnelModeBar() {
+  const L = leadsData();
+  const bar = el("div", { class: "filters funnel-modes" });
+  if (L) {
+    bar.append(el("div", { class: "seg", role: "group", "aria-label": "Режим" },
+      [["contacts", "По обращениям"], ["people", "По клиентам"]].map(([id, label]) =>
+        el("button", { type: "button", "aria-pressed": String(state.funnelMode === id),
+          onclick: () => { state.funnelMode = id; save(); render(); } }, label))));
+  }
+  const pick = (label, value, options, set) => {
+    const sel = el("select", { "aria-label": label }, options.map(([v, t]) => el("option", { value: v, selected: v === value }, t)));
+    sel.addEventListener("change", () => { set(sel.value); save(); render(); });
+    return sel;
+  };
+  bar.append(pick("Канал", state.funnelChannel, [["", "Все каналы"], ...FUNNEL_CHANNELS], v => { state.funnelChannel = v; }));
+  if (L) bar.append(pick("Группа клиентов", state.funnelGroup, [["", "Все клиенты"], ...LEAD_GROUPS], v => { state.funnelGroup = v; }));
+  return bar;
+}
+
+// Режим «по обращениям» с фильтром группы: цифры каналов — из списка обращений
+// (дни без списка в такую выборку не входят — это видно в «Дней с данными»).
+function funnelGroupRows(channels, range, days) {
+  const L = leadsData();
+  if (!L || !state.funnelGroup) return;
+  for (const ch of channels) {
+    if (ch.key === "instagram") { ch.rows = []; ch.covered = 0; continue; }     // у итогов Instagram групп нет
+    const g = contactsByGroup(L, range.from, range.to, DATA.today, ch.key)[state.funnelGroup];
+    const cov = leadsCoverage(L, ch.key, days);
+    ch.covered = cov.listed;
+    ch.rows = cov.listed ? [{ contacts: g.contacts, leads: g.leads, bookings: g.bookings }] : [];
+  }
+}
+
+function funnelGroupsCard(range, days) {
+  const L = leadsData();
+  if (!L) return null;
+  const keys = (state.funnelChannel ? [state.funnelChannel] : ["calls", "messages"]).filter(k => k !== "instagram");
+  if (!keys.length) return null;
+  const per = keys.map(k => contactsByGroup(L, range.from, range.to, DATA.today, k));
+  const row = (label, get, cls) => {
+    const v = per.reduce((a, g) => { const x = get(g); return { contacts: a.contacts + x.contacts, leads: a.leads + x.leads, bookings: a.bookings + x.bookings }; },
+      { contacts: 0, leads: 0, bookings: 0 });
+    return el("tr", { class: cls }, el("th", { scope: "row" }, label), el("td", {}, v.contacts), el("td", {}, v.leads),
+      el("td", {}, v.bookings), el("td", {}, pctOf(v.leads, v.contacts)), el("td", {}, pctOf(v.bookings, v.leads)));
+  };
+  const rows = LEAD_GROUPS.map(([k, label]) => row(label, g => g[k]));
+  rows.push(row("Итого", g => LEAD_GROUPS.reduce((a, [k]) => ({ contacts: a.contacts + g[k].contacts,
+    leads: a.leads + g[k].leads, bookings: a.bookings + g[k].bookings }), { contacts: 0, leads: 0, bookings: 0 }), "total"));
+  const cov = keys.map(k => { const c = leadsCoverage(L, k, days);
+    return `${k === "calls" ? "звонки" : "переписки"} — ${c.listed} из ${days.length} дн.` +
+      (c.partial.length ? ` (частично: ${c.partial.map(short).join(", ")})` : ""); });
+  return el("section", { class: "card funnel-card" },
+    el("h2", { class: "section-title" }, "Новые и действующие клиенты"),
+    table(["Группа", "Обращения", "Лиды", "Записи", "В лид", "Из лида в запись"], rows),
+    el("p", { class: "funnel-note" }, "Группа — по истории визитов в METOD iki на момент первого обращения человека в выбранном " +
+      "периоде: действующие — был хотя бы один визит «пришёл», новые — не было; статус неизвестен — нет номера, номер общий " +
+      "у нескольких клиентов или YClients не ответил. Обращения — как в разделах «Звонки» и «Переписки» (лиды и «Не считали»)."),
+    el("p", { class: "funnel-note" }, `Считается по дням со списком людей: ${endDot(cov.join("; "))} Instagram Direct — итогами, без групп.`));
+}
+
+function funnelPeopleCase(r, L) {
+  const who = r.anon ? "Без идентификации" : (r.person.nm || "") + (r.person.ph ? ` ${phoneText(r.person.ph)}` : "") || "Клиент";
+  const chLabel = { calls: "Звонок", messages: "Переписка" };
+  const lines = r.contacts.map(c => el("div", { class: "cm" },
+    `${short(c.d)} ${c.at.slice(11, 16)} · ${chLabel[c.ch] || c.ch}${c.src ? ` (${c.src})` : ""} · ` +
+    (c.l ? (c.b || (c.rec || []).length ? "лид, запись" : "лид без записи") : `не лид: ${REASONS[c.r] || c.r}`)));
+  const recs = r.recs.map(i => {
+    const x = L.records[i];
+    const state_ = x.x ? "запись удалена" : x.a === 1 ? "пришёл" : x.a === -1 ? "не пришёл" : x.f ? "приём впереди" : "без отметки";
+    const rev = x.a === 1 && !x.x ? (x.rev === null || x.rev === undefined ? " · сумма неизвестна" : ` · ${rub(x.rev)}`) : "";
+    return el("div", { class: "cm" }, `Запись создана ${short(x.c.slice(0, 10))} → приём ${short(x.v.slice(0, 10))} ${x.v.slice(11, 16)} · ${state_}${rev}`);
+  });
+  return el("li", {},
+    el("div", { class: "funnel-case-head" }, el("strong", {}, who),
+      el("span", { class: "funnel-note" }, `${leadGroupLabel.get(r.status)} · ${r.channel === "calls" ? "звонки" : "переписки"}`)),
+    lines, recs.length ? recs : null);
+}
+
+function phoneText(d) {
+  return d.length === 11 && d[0] === "7" ? `+7 ${d.slice(1, 4)} ${d.slice(4, 7)}-${d.slice(7, 9)}-${d.slice(9)}` : `+${d}`;
+}
+
+function viewFunnelPeople(root, range, days) {
+  const L = leadsData();
+  const ycOk = L.yclients === "ok";
+  if (state.funnelChannel === "instagram") {
+    root.append(el("div", { class: "note-box" }, "По Instagram Direct итоги вносятся вручную, без людей — в воронке по клиентам " +
+      "их нет. Цифры Instagram — в режиме «По обращениям»."));
+    return;
+  }
+  const all = leadsPeople(L, range.from, range.to, DATA.today);
+  const byChannel = r => !state.funnelChannel || r.channel === state.funnelChannel;
+  const byGroup = r => !state.funnelGroup || r.status === state.funnelGroup;
+  const rows = all.filter(r => byChannel(r) && byGroup(r));
+  const known = rows.filter(r => !r.anon), anon = rows.filter(r => r.anon);
+  const t = leadsTotals(known, L), ta = leadsTotals(anon, L);
+  const dash = v => (ycOk ? v : "—");
+  root.append(el("div", { class: "tiles six" },
+    tile({ label: "Обратились", value: String(t.people), sub: anon.length ? `+ ${anon.length} без идентификации` : "разных людей" }),
+    tile({ label: "Лиды", value: String(t.leads), sub: ta.leads ? `+ ${ta.leads} без идентификации` : "могли записаться" }),
+    tile({ label: "Оставили контакт", value: String(t.contactLeft), sub: `${pctOf(t.contactLeft, t.contactKnown)} лидов` }),
+    tile({ label: "Записались", value: String(t.booked), sub: `записей ${t.records}` + (ta.booked ? ` · + ${ta.booked} без идентификации` : "") }),
+    tile({ label: "Пришли", value: dash(String(t.came)), sub: ycOk ? `визитов ${t.visits}` + (t.future ? ` · впереди ${t.future}` : "") : "YClients не ответил" }),
+    tile({ label: "Выручка", value: dash(rub(t.revenue)), sub: !ycOk ? "YClients не ответил"
+      : t.revenueUnknown ? `у ${t.revenueUnknown} визитов сумма неизвестна` : "оплаты по визитам из воронки" })),
+    el("div", { class: "tiles" },
+      tile({ label: "Из обращения в лид", value: pctOf(t.leads, t.people) }),
+      tile({ label: "Из лида в запись", value: pctOf(t.booked, t.leads) }),
+      tile({ label: "Из записи в визит", value: ycOk ? pctOf(t.came, t.booked) : "—" }),
+      tile({ label: "Оставили контакт", value: pctOf(t.contactLeft, t.contactKnown), sub: "доля лидов" })));
+
+  const head = ["", "Обратились", "Лиды", "Оставили контакт", "Записались", "Пришли", "Выручка", "В лид", "В запись", "В визит"];
+  const line = (label, tt, cls) => el("tr", { class: cls }, el("th", { scope: "row" }, label),
+    el("td", {}, tt.people), el("td", {}, tt.leads), el("td", {}, tt.contactLeft), el("td", {}, tt.booked),
+    el("td", {}, dash(tt.came)), el("td", {}, ycOk ? rub(tt.revenue) : "—"),
+    el("td", {}, pctOf(tt.leads, tt.people)), el("td", {}, pctOf(tt.booked, tt.leads)), el("td", {}, ycOk ? pctOf(tt.came, tt.booked) : "—"));
+  // По группам — внутри выбранного канала; по каналам — внутри выбранной группы
+  const chRows = all.filter(byChannel), grRows = all.filter(byGroup);
+  const groupLines = LEAD_GROUPS.map(([k, label]) => line(label, leadsTotals(chRows.filter(r => !r.anon && r.status === k), L)));
+  groupLines.push(line("Итого людей", leadsTotals(chRows.filter(r => !r.anon), L), "total"));
+  const chAnon = chRows.filter(r => r.anon);
+  if (chAnon.length) groupLines.push(line("Без идентификации", leadsTotals(chAnon, L)));
+  const channelLines = FUNNEL_CHANNELS.map(([k, label]) => k === "instagram"
+    ? el("tr", {}, el("th", { scope: "row" }, label), head.slice(1).map(() => el("td", {}, "—")))
+    : line(label, leadsTotals(grRows.filter(r => !r.anon && r.channel === k), L)));
+  channelLines.push(line("Итого людей", leadsTotals(grRows.filter(r => !r.anon), L), "total"));
+
+  const cov = ["calls", "messages"].map(k => { const c = leadsCoverage(L, k, days);
+    return `${k === "calls" ? "звонки" : "переписки"} — ${c.listed} из ${days.length} дн.` +
+      (c.partial.length ? ` (восстановлены частично: ${c.partial.map(short).join(", ")})` : ""); });
+  const updated = L.generated_at ? `${short(L.generated_at.slice(0, 10))} в ${L.generated_at.slice(11, 16)}` : "—";
+  const notes = [
+    `Люди сопоставлены по дням со списком обращений: ${endDot(cov.join("; "))} Instagram Direct — итогами, без людей.`,
+    t.windowOpen ? `У ${t.windowOpen} лидов без записи ещё не прошло 7 дней — запись может появиться.` : null,
+    t.future ? `У ${t.future} записавшихся приём ещё впереди.` : null,
+    t.bookedNoRecord ? `У ${t.bookedNoRecord} записавшихся запись в YClients не найдена (записали другого человека или на другой номер) — в «Пришли» и выручку они не входят.` : null,
+    ycOk ? null : "YClients не ответил при последнем обновлении: статус, визиты и выручка неизвестны.",
+    `Обновлено ${updated}.`,
+  ].filter(Boolean);
+
+  const list = rows.slice(0, 500);
+  const details = el("details", { class: "funnel-cases" }, el("summary", {}, `Люди за период (${rows.length})`));
+  let built = false;
+  details.addEventListener("toggle", () => {
+    if (!details.open || built) return;
+    built = true;
+    details.append(el("ol", {}, list.map(r => funnelPeopleCase(r, L))),
+      rows.length > list.length ? el("p", { class: "funnel-note" }, `Показаны первые ${list.length} из ${rows.length}.`) : null);
+  });
+
+  root.append(
+    el("section", { class: "card funnel-card" }, el("h2", { class: "section-title" }, "Новые и действующие клиенты"),
+      table(head.map((h, i) => (i ? h : "Группа")), groupLines)),
+    el("section", { class: "card funnel-card" }, el("h2", { class: "section-title" }, "Каналы"),
+      table(head.map((h, i) => (i ? h : "Канал")), channelLines),
+      el("p", { class: "funnel-note" }, "Канал человека — его первого обращения-лида в периоде (если лида не было — первого обращения).")),
+    el("div", { class: "note-box" },
+      "Один человек за период — один раз: по клиенту в YClients или его номеру, в том числе номеру, который он написал в " +
+      "переписке; без номера — отдельно («без идентификации»), по собеседнику в мессенджере. Группа — по визитам «пришёл» в " +
+      "METOD iki до первого обращения в периоде (первый визит уже после обращения — клиент новый). Записались — запись в " +
+      "YClients, созданная с дня обращения-лида по 7-й день после (приём может быть позже). Пришли — визит «пришёл»: отмены и " +
+      "неявки не считаются. Выручка — оплаты за эти визиты деньгами (за вычетом возвратов) и сертификатами, без скидок; каждая " +
+      "запись и операция — один раз."),
+    el("section", { class: "card funnel-card" }, notes.map(n => el("p", { class: "funnel-note" }, n)), details));
+}
+
+function viewFunnel(root) {
+  const preset = periodDays();
+  const range = funnelRange || { from: preset[0], to: preset.at(-1) };
+  const first = Date.parse(range.from), last = Date.parse(range.to);
+  const days = [];
+  for (let time = first; time <= last; time += 86400000) days.push(new Date(time).toISOString().slice(0, 10));
+  let entries = [], storageError = false;
+  try { entries = instagramEntries(); } catch { storageError = true; }
+  const instagram = funnelInstagram(days, range, entries);
+  const channels = [["calls", "Звонки"], ["messages", "Переписки в мессенджерах"]].map(([key, title]) => {
+    const available = days.filter(day => Object.entries(DATA.conversion[key]?.[day]?.studios || {})
+      .some(([studio]) => !state.studio || state.studio === studio));
+    const totals = available.length ? convTotals(key, available) : null;
+    return { key, title, covered: available.length, rows: totals ? [{
+      contacts: totals.clients + totals.excluded, leads: totals.clients, bookings: totals.booked,
+    }] : [] };
+  });
+  channels.push({ key: "instagram", title: "Instagram Direct", covered: instagram.covered.size, rows: instagram.rows });
+  funnelGroupRows(channels, range, days);
+  const shownChannels = state.funnelChannel ? channels.filter(ch => ch.key === state.funnelChannel) : channels;
+  const all = shownChannels.flatMap(channel => channel.rows);
+  const show = value => value === null ? "—" : value.toLocaleString("ru-RU");
+  const display = (rows, key) => show(funnelSum(rows, key));
+  const coverage = [
+    instagram.covered.size ? `Instagram Direct · данные за ${instagram.covered.size} из ${days.length} дн.` : "За выбранный период данных Instagram Direct нет.",
+    instagram.onlineDays.size ? `Из автоматической сводки · ${instagram.onlineDays.size} дн.` : null,
+    instagram.manual.length ? `Введено вручную · ${instagram.manual.length} пер.` : null,
+    instagram.partial ? "Ручные итоги включаются только целиком. Выберите даты сохранённого периода." : null,
+    instagram.overlap ? "Пересекающиеся ручные итоги пропущены, используются автоматические данные за доступные дни." : null,
+  ].filter(Boolean).join(" ");
+  const filter = el("form", { class: "funnel-fields funnel-range" });
+  const from = el("input", { type: "date", value: range.from, required: true });
+  const to = el("input", { type: "date", value: range.to, required: true });
+  const filterError = el("span", { class: "funnel-error", role: "status" });
+  filter.append(el("label", {}, "С", from), el("label", {}, "По", to),
+    el("button", { class: "icon-btn", type: "submit" }, "Показать"), filterError);
+  filter.addEventListener("submit", event => {
+    event.preventDefault();
+    const selected = { from: from.value, to: to.value };
+    if (!funnelRangeValid(selected)) { filterError.textContent = "Проверьте даты периода."; return; }
+    funnelRange = selected;
+    render();
+  });
+  const tableRows = shownChannels.map(({ title, rows, covered }) => el("tr", {},
+    el("th", { scope: "row" }, title),
+    FUNNEL_FIELDS.map(([key]) => el("td", {}, display(rows, key))),
+    el("td", {}, funnelRate(rows, "leads", "contacts")), el("td", {}, funnelRate(rows, "bookings", "leads")),
+    el("td", {}, `${covered} из ${days.length}`)));
+  root.append(filter, funnelModeBar());
+  if (state.funnelMode === "people" && leadsData()) {
+    viewFunnelPeople(root, range, days);
+    return;
+  }
+  root.append(
+    el("div", { class: "tiles" },
+      FUNNEL_FIELDS.map(([key, label]) => tile({ label, value: display(all, key), sub: "По доступным данным" })),
+      tile({ label: "Из лида в запись", value: funnelRate(all, "bookings", "leads"), sub: "По данным с двумя показателями" })),
+    el("section", { class: "card funnel-card" }, el("h2", { class: "section-title" }, "Каналы"),
+      table(["Канал", "Обращения", "Лиды", "Записи", "В лид", "Из лида в запись", "Дней с данными"], tableRows),
+      el("p", { class: "funnel-note" }, coverage),
+      el("p", { class: "funnel-note" }, "В итогах по каналам один человек может учитываться несколько раз."),
+      state.funnelGroup ? el("p", { class: "funnel-note" }, `Группа «${leadGroupLabel.get(state.funnelGroup)}»: цифры каналов — из списка обращений, ` +
+        "только по дням, где он есть; Instagram Direct — итогами, без групп.") : null),
+    funnelGroupsCard(range, days),
+    unbookedReport(shownChannels, days),
+    storageError ? el("p", { class: "funnel-error", role: "status" }, "Сохранённые в браузере итоги Instagram недоступны.")
+      : funnelInputs(range, entries, render));
+}
+
 const TABS = [
   { id: "calls", label: "Звонки", view: viewCalls },
   { id: "messages", label: "Переписки", view: viewMessages },
+  { id: "funnel", label: "Конверсии", view: viewFunnel, when: () => org().id === "metod" },
   { id: "dynamics", label: "Динамика", view: viewDynamics },
   { id: "reviews", label: "Отзывы", view: viewReviews },
   { id: "admins", label: "Администраторы", view: viewAdmins },
@@ -2180,7 +2822,8 @@ const studiosOf = tab => (tab === "lk" && lkData() ? lkStudios() : DATA.studios)
 function setStudio(s) { state.studio = s; save(); render(); window.scrollTo({ top: 0, behavior: "smooth" }); }
 function save() {
   try { localStorage.setItem("fr-cs-view", JSON.stringify({ tab: state.tab, studio: state.studio, period: state.period,
-    reviewsKind: state.reviewsKind, dynSlice: state.dynSlice })); }
+    reviewsKind: state.reviewsKind, dynSlice: state.dynSlice, funnelMode: state.funnelMode,
+    funnelChannel: state.funnelChannel, funnelGroup: state.funnelGroup })); }
   catch (e) { /* не страшно */ }
 }
 function restore() {
@@ -2194,6 +2837,9 @@ function restore() {
     for (const [ch] of DYN_CH) {
       if (DYN_SLICES.some(([id]) => id === (v.dynSlice || {})[ch])) state.dynSlice[ch] = v.dynSlice[ch];
     }
+    if (v.funnelMode === "people" || v.funnelMode === "contacts") state.funnelMode = v.funnelMode;
+    if (["", "calls", "messages", "instagram"].includes(v.funnelChannel)) state.funnelChannel = v.funnelChannel;
+    if (["", "new", "existing", "unknown"].includes(v.funnelGroup)) state.funnelGroup = v.funnelGroup;
   } catch (e) { /* по умолчанию */ }
 }
 
@@ -2208,15 +2854,15 @@ function renderFilters() {
   sel.addEventListener("change", () => setStudio(sel.value));
   if (DATA.studios.length > 1) f.append(sel);    // у клиники одна «студия» — выбирать нечего
   f.append(el("div", { class: "seg", role: "group", "aria-label": "Период" },
-    PERIODS.map(p => el("button", { type: "button", "aria-pressed": String(p.id === state.period),
-      onclick: () => { state.period = p.id; save(); render(); } }, p.label))));
+    PERIODS.map(p => el("button", { type: "button", "aria-pressed": String(p.id === state.period && !(state.tab === "funnel" && funnelRange)),
+      onclick: () => { state.period = p.id; if (state.tab === "funnel") funnelRange = null; save(); render(); } }, p.label))));
   // Отдельным списком, а не шестой кнопкой: на телефоне ряд периодов листается
   // вбок, и кнопка в его конце пряталась бы за краем экрана.
-  const cur = monthOf(state.period);
+  const cur = state.tab === "funnel" && funnelRange ? null : monthOf(state.period);
   const month = el("select", { class: `month${cur ? " on" : ""}`, "aria-label": "Месяц" },
     el("option", { value: "", disabled: true, selected: !cur }, "Выбрать месяц"),
     dataMonths().map(m => el("option", { value: m, selected: m === cur }, monthLabel(m))));
-  month.addEventListener("change", () => { state.period = `m:${month.value}`; save(); render(); });
+  month.addEventListener("change", () => { state.period = `m:${month.value}`; if (state.tab === "funnel") funnelRange = null; save(); render(); });
   f.append(month);
 }
 
