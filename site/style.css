@@ -242,6 +242,11 @@ td .pct { color: var(--muted); font-size: 12px; margin-left: 4px; }
    обычного процента, второй селектор — для «Ответ», где span не .pct. */
 td .pct.flag-bad, td span.flag-bad { color: var(--warn-ink); font-weight: 700; }
 tr.total td { font-weight: 700; }
+/* «За всё время по студиям» в «Личном кабинете»: полоска — доля от самой большой строки (макет заказчицы 15.12 —
+   столбики по студиям), число справа */
+.bar-cell { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 140px; }
+.bar-cell i { display: block; height: 8px; border-radius: 4px; background: color-mix(in srgb, var(--calls) 55%, transparent); }
+.bar-cell b { min-width: 28px; font-weight: 600; }
 
 /* ── Списки людей ─────────────────────────────────────────────────────── */
 .day { margin-bottom: 14px; }
