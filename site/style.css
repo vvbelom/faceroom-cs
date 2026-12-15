@@ -324,12 +324,24 @@ table.ppl td.note-col {
   width: 100%; max-width: 560px;
 }
 .modal.modal-wide { max-width: 820px; }
+/* «Доработки» с колонкой итога разбора — восемь колонок, в 820px не помещаются */
+.modal.modal-wide.doworks-modal { max-width: 1100px; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 2px; }
 .modal-head h2 { margin: 0; font-size: 16px; }
 .modal .tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 2px; }
 .modal-body { max-height: 70vh; overflow-y: auto; margin-top: 10px; }
 .doworks-orig { font-size: 13px; color: var(--ink-2); }
 .doworks-comment { font-size: 13px; font-weight: 600; margin-top: 4px; }
+/* Итог «Пчёлки» у отметки: метка, ниже — причина (группа или вопрос) и день */
+.doworks-status { font-size: 13px; font-weight: 600; color: var(--ink); min-width: 160px; }
+.doworks-why { display: block; font-weight: 400; color: var(--ink-2); margin-top: 3px; }
+.doworks-at { display: block; font-weight: 500; color: var(--muted); font-size: 12px; margin-top: 3px; }
+
+/* ── «Динамика»: срезы над графиком конверсии по месяцам ─────────────────── */
+.dyn-tools { margin: 0 0 10px; }
+.dyn-tools .seg { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.dyn-tools .seg::-webkit-scrollbar { display: none; }
+.dyn-tools .seg button { flex: none; }
 .tag {
   display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
   margin: 0 4px 4px 0; white-space: nowrap;

@@ -14,11 +14,12 @@ let DATA = null;
 // поэтому app.js у обеих страниц один и тот же.
 const ORG_DEFAULT = { id: "faceroom", name: "FaceRoom", all_label: "Вся сеть", doworks: true,
                       doworks_by: "управляющими",
-                      reviews_sources: "YClients и площадки (Яндекс Карты, 2ГИС и др.)" };
+                      reviews_sources: "YClients и карты (Яндекс Карты, 2ГИС)" };
 const org = () => Object.assign({}, ORG_DEFAULT, (DATA && DATA.org) || {});
 const allLabel = () => org().all_label;
 const state = { tab: "calls", studio: "", period: "cur_week", query: "",
-                tagFilter: { calls: new Set(), messages: new Set() }, listFilter: {}, reviewsKind: "public", admin: "" };
+                tagFilter: { calls: new Set(), messages: new Set() }, listFilter: {}, reviewsKind: "public", admin: "",
+                dynSlice: { messages: "day", calls: "day" } };
 
 // ── Мелочи ─────────────────────────────────────────────────────────────────
 const $ = sel => document.querySelector(sel);
@@ -732,7 +733,9 @@ const respMinutes = acc => (acc.weight ? Math.round(acc.sum / acc.weight / 6) / 
 function convNote(ch, days) {
   const first = firstDayWith(ch, "no_booking_expected");
   return el("div", { class: "note-box" },
-    "Запись — новая запись в YClients, созданная в день обращения; перенос визита по просьбе клиента тоже считается записью. ",
+    "Запись — новая запись в YClients в любой студии сети, созданная в день обращения или в следующие 7 дней (с 13.11.2026; ",
+    "раньше — только в день обращения). Перенос своей записи — не обращение: в конверсию не входит. Как меняется доля, если ",
+    "ждать записи день, неделю или месяц, — в разделе «Динамика». ",
     "В конверсию не входят обращения, где записи и не ждали («Не считали»). Отмены остаются — это шанс перезаписать клиента.",
     first && first > days[0]
       ? ` Такие обращения вычёркиваются с ${short(first)}; за более ранние дни они входят в расчёт, и конверсия там ниже.` : "");
@@ -2002,11 +2005,170 @@ function viewLk(root) {
     "По экспертам — сотрудник записи; клиент, который был у двух сотрудников, засчитан каждому. Оценки визитов из кабинета — в разделе «Отзывы»."));
 }
 
+// ── Раздел «Динамика» ──────────────────────────────────────────────────────
+// Просьба заказчицы 15.12.2026: конверсия в запись по месяцам — все месяцы с
+// данными, но не больше шести, — в трёх срезах по одним и тем же обращениям:
+// записались в день обращения, в течение недели, в течение месяца (30 дней).
+// Отдельно переписки и звонки, линии «все обратившиеся» и «первичные». Срезы
+// считает booked_later.py: у строки студии в срезе дня booked_day/_week/_month и
+// то же у первичных. Плюс таблица первичных, которые так и не записались, за
+// месяц — со скачиванием: кто записался позже (booked_on), из неё уходит.
+const DYN_SLICES = [["day", "В день обращения"], ["week", "За неделю"], ["month", "За месяц"]];
+const DYN_MONTHS = 6;
+const DYN_CH = [["messages", "Переписки"], ["calls", "Звонки"]];
+
+function dynMonths() {
+  const days = [DATA.conversion.calls, DATA.conversion.messages].flatMap(Object.keys);
+  return [...new Set(days.map(d => d.slice(0, 7)))].sort().slice(-DYN_MONTHS);
+}
+// Месяц для таблицы — из периода сверху: выбранный месяц, текущий или прошлый;
+// у «вчера» и недель — месяц, в котором период кончается.
+const dynTableMonth = () => { const d = periodDays(); return d[d.length - 1].slice(0, 7); };
+
+// Сумма за месяц. Срез, которого нет хоть у одного дня с обращениями, — null:
+// «не считали» честнее, чем заниженная доля (недели и месяца нет у дней, которые
+// booked_later.py ещё не пересчитал; у первичных их нет до 01.10.2026).
+function dynTotals(ch, month, studio = state.studio) {
+  const t = { clients: 0, primary: 0, days: 0, last: "", num: { day: 0, week: 0, month: 0 },
+              pnum: { day: 0, week: 0, month: 0 }, unknown: new Set() };
+  for (const [day, snap] of Object.entries(DATA.conversion[ch])) {
+    if (day.slice(0, 7) !== month) continue;
+    t.days++; if (day > t.last) t.last = day;
+    for (const [name, r] of Object.entries(snap.studios || {})) {
+      if (studio && name !== studio) continue;
+      t.clients += r.clients || 0; t.primary += r.primary || 0;
+      // день — как в вечернем отчёте: без тех, кого утром дописала «неделя»
+      t.num.day += "booked_day" in r ? r.booked_day : Math.max(0, (r.booked || 0) - (r.booked_later || 0));
+      t.pnum.day += "primary_booked_day" in r ? r.primary_booked_day
+        : Math.max(0, (r.primary_booked || 0) - (r.primary_booked_later || 0));
+      for (const s of ["week", "month"]) {
+        if (`booked_${s}` in r) t.num[s] += r[`booked_${s}`]; else if (r.clients) t.unknown.add(s);
+        if (`primary_booked_${s}` in r) t.pnum[s] += r[`primary_booked_${s}`]; else if (r.primary) t.unknown.add(`p_${s}`);
+      }
+    }
+  }
+  return t;
+}
+
+function dynChart(ch, chLabel) {
+  const slice = state.dynSlice[ch] || "day";
+  const months = dynMonths();
+  const totals = months.map(m => dynTotals(ch, m));
+  const val = (t, primary) => {
+    if (!t.days) return null;
+    if (t.unknown.has(primary ? `p_${slice}` : slice)) return null;
+    const num = primary ? t.pnum[slice] : t.num[slice], den = primary ? t.primary : t.clients;
+    return den ? pct(num, den) : null;
+  };
+  const det = (t, primary) => {
+    if (!t.days || t.unknown.has(primary ? `p_${slice}` : slice)) return null;
+    const num = primary ? t.pnum[slice] : t.num[slice], den = primary ? t.primary : t.clients;
+    return den ? `${num} из ${den}` : null;
+  };
+  const seg = el("div", { class: "seg", role: "group", "aria-label": "Срез" },
+    DYN_SLICES.map(([id, lab]) => el("button", { type: "button", "aria-pressed": String(id === slice),
+      onclick: () => { state.dynSlice[ch] = id; save(); render(); } }, lab)));
+  const lastMonth = months[months.length - 1];
+  const lastT = totals[totals.length - 1];
+  const unfinished = lastT && lastT.last && lastT.last < lastOfMonth(lastMonth) ? ` · ${monthLabel(lastMonth)} — по ${short(lastT.last)}` : "";
+  const noPrimary = totals.some(t => t.days && t.unknown.has(`p_${slice}`)) && slice !== "day"
+    ? " · первичных, записавшихся позже, отмечаем с октября" : "";
+  return el("div", { class: "card" },
+    el("h2", {}, `${chLabel}: конверсия в запись по месяцам, %`),
+    el("p", { class: "cap" }, `${state.studio || allLabel()} · записались ${DYN_SLICES.find(s => s[0] === slice)[1].toLowerCase()}` +
+      ` из обратившихся${unfinished}${noPrimary}`),
+    el("div", { class: "dyn-tools" }, seg),
+    chart({ kind: "line", labels: months.map(monthLabel), tipTitle: i => monthLabel(months[i]), yMax: 100,
+            fmt: v => `${ruNum(v)}%`,
+            aria: `${chLabel}: конверсия в запись по месяцам (${DYN_SLICES.find(s => s[0] === slice)[1].toLowerCase()}), все обратившиеся и первичные`,
+            series: [{ name: "Все обратившиеся", color: CH_COLOR[ch], values: totals.map(t => val(t, false)), detail: totals.map(t => det(t, false)) },
+                     { name: "Первичные", color: "--primary", values: totals.map(t => val(t, true)), detail: totals.map(t => det(t, true)) }] }));
+}
+
+// Первичные, которые обратились за месяц и так и не записались: ни в день
+// обращения, ни в следующие 30 дней (записался позже — у строки booked_on, её
+// нет в таблице). Один человек — одна строка: первое обращение, сколько раз и по
+// каким каналам обращался.
+function neverBookedRows(month, studio = state.studio) {
+  const byKey = new Map();
+  let trimmed = false;
+  for (const [ch] of DYN_CH) {
+    for (const [day, snap] of Object.entries(DATA.conversion[ch])) {
+      if (day.slice(0, 7) !== month) continue;
+      if (snap.lists_trimmed) { trimmed = true; continue; }
+      for (const [name, r] of Object.entries(snap.studios || {})) {
+        if (studio && name !== studio) continue;
+        for (const u of r.unbooked || []) {
+          if (!u.primary || u.booked_on) continue;
+          const key = u.phone ? `p${u.phone}` : `n${name}|${u.name || ""}|${day}|${u.note || ""}`;
+          const row = byKey.get(key);
+          if (!row) byKey.set(key, { day, studio: name, phone: u.phone || "", name: u.name || "", note: u.note || "",
+                                     chs: new Set([ch]), times: 1 });
+          else {
+            row.times++; row.chs.add(ch);
+            if (day < row.day) Object.assign(row, { day, studio: name, note: u.note || row.note });
+          }
+        }
+      }
+    }
+  }
+  const rows = [...byKey.values()].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
+  return { rows, trimmed };
+}
+
+function neverBookedCard() {
+  const month = dynTableMonth();
+  const { rows, trimmed } = neverBookedRows(month);
+  const card = el("div", { class: "card people" });
+  const head = ["Первое обращение", "Студия", "Канал", "Клиент", "Обращений", "Что было"];
+  // Длинный список свёрнут до PAGE строк, но скрытые строки остаются в таблице — CSV берёт все.
+  // Таблица людей (ppl) — с выравниванием влево, как «Кто требует внимания».
+  const pplTable = (h, trs) => el("div", { class: "tbl-wrap" }, el("table", { class: "ppl" },
+    el("thead", {}, el("tr", {}, h.map(x => el("th", {}, x)))), el("tbody", {}, trs)));
+  const tbl = rows.length ? pplTable(head, rows.map((r, i) => el("tr", i >= PAGE ? { hidden: true } : {},
+    el("td", { "data-l": "Первое обращение" }, short(r.day)),
+    el("td", { "data-l": "Студия" }, r.studio),
+    el("td", { "data-l": "Канал" }, [...r.chs].map(c => (c === "calls" ? "звонок" : "переписка")).join(", ")),
+    // Ссылка — по каналу: звонок — история Мегафона, переписка — карточка в YClients
+    el("td", { "data-l": "Клиент", class: "who" }, externalPhoneLink([...r.chs][0], r.phone) || r.name || "без номера",
+      r.phone && r.name ? el("span", { class: "nm" }, r.name) : null),
+    el("td", { "data-l": "Обращений" }, String(r.times)),
+    el("td", { "data-l": "Что было", class: "cmt" }, r.note)))) : null;
+  card.append(
+    el("div", { class: "card-head" }, el("h2", {}, `Первичные, которые так и не записались · ${monthLabel(month)}`),
+      tbl ? dlButton(`первичные-не-записались-${month}.csv`, () => tbl) : null),
+    el("p", { class: "cap" }, `${state.studio || allLabel()} · первичные клиенты, которые обратились в этом месяце и не записались ` +
+      "ни в день обращения, ни в течение 30 дней после него (запись в YClients в любой студии сети). Записался позже — уходит " +
+      "из таблицы со следующим обновлением страницы. Месяц — из периода сверху."),
+    tbl || el("div", { class: "empty-box" }, trimmed
+      ? `Списки людей хранятся с ${short(DATA.lists_from)} — за этот месяц остались только цифры`
+      : "За этот месяц таких нет"));
+  if (rows.length > PAGE) {
+    const more = el("button", { class: "more", type: "button", onclick: () => {
+      tbl.querySelectorAll("tr[hidden]").forEach(tr => { tr.hidden = false; });
+      more.remove();
+    } }, `Показать всех (${rows.length})`);
+    card.append(more);
+  }
+  return card;
+}
+
+function viewDynamics(root) {
+  root.append(el("div", { class: "grid2" }, ...DYN_CH.map(([ch, lab]) => dynChart(ch, lab))));
+  root.append(neverBookedCard());
+  root.append(el("div", { class: "note-box" },
+    "Обращения одни и те же, меняется только срок: «в день обращения» — запись создана в тот же день (так считает вечерний ",
+    "отчёт), «за неделю» — в течение 7 дней, «за месяц» — в течение 30 дней после обращения, в любой студии сети. ",
+    "У обращений последних дней срок ещё не истёк — доля за неделю и за месяц у последнего месяца будет расти. ",
+    "Что не входит в конверсию («Не считали»), — как в разделах «Звонки» и «Переписки»."));
+}
+
 // ── Каркас ─────────────────────────────────────────────────────────────────
 // when — раздел есть не у всех: «Личный кабинет» — только когда в данных есть кабинет (у FaceRoom).
 const TABS = [
   { id: "calls", label: "Звонки", view: viewCalls },
   { id: "messages", label: "Переписки", view: viewMessages },
+  { id: "dynamics", label: "Динамика", view: viewDynamics },
   { id: "reviews", label: "Отзывы", view: viewReviews },
   { id: "admins", label: "Администраторы", view: viewAdmins },
   { id: "lk", label: "Личный кабинет", view: viewLk, when: () => !!lkData() },
@@ -2018,7 +2180,7 @@ const studiosOf = tab => (tab === "lk" && lkData() ? lkStudios() : DATA.studios)
 function setStudio(s) { state.studio = s; save(); render(); window.scrollTo({ top: 0, behavior: "smooth" }); }
 function save() {
   try { localStorage.setItem("fr-cs-view", JSON.stringify({ tab: state.tab, studio: state.studio, period: state.period,
-    reviewsKind: state.reviewsKind })); }
+    reviewsKind: state.reviewsKind, dynSlice: state.dynSlice })); }
   catch (e) { /* не страшно */ }
 }
 function restore() {
@@ -2029,6 +2191,9 @@ function restore() {
     if (PERIODS.some(p => p.id === v.period) || dataMonths().includes(monthOf(v.period))) state.period = v.period;
     if (v.reviewsKind === "chat" || v.reviewsKind === "public" || v.reviewsKind === "all"
         || (v.reviewsKind === "lk" && lkData())) state.reviewsKind = v.reviewsKind;
+    for (const [ch] of DYN_CH) {
+      if (DYN_SLICES.some(([id]) => id === (v.dynSlice || {})[ch])) state.dynSlice[ch] = v.dynSlice[ch];
+    }
   } catch (e) { /* по умолчанию */ }
 }
 
@@ -2083,8 +2248,18 @@ function render() {
 // служебный, не основной сценарий страницы. «Выполнено» шлёт action=resolve
 // на DOWORKS_URL; на успехе запись убирается из DATA.doworks и перерисовкой
 // панели — чтобы не копить разобранное вечно (со следующей сборки отчёта она
-// и для остальных управляющих пропадёт из payload, см. flatten_doworks).
+// и для остальных управляющих пропадёт из payload, см. split_doworks).
+// С 15.12.2026 (просьба заказчицы: «пчела должна убирать решённые ошибки из
+// списка, отмечать их галочками») отметки, которые «Пчёлка» разобрала до конца,
+// в открытых не показываются: они в DATA.doworks_done и видны по кнопке
+// «Разобрано ✓» — с итогом разбора. У открытых — пометка, чего они ждут (r.pchelka).
 const DOWORKS_CH = [["calls", "Звонок"], ["messages", "Переписка"]];
+function doworksStatus(info) {
+  if (!info || !info.label) return null;
+  return el("div", { class: "doworks-status" }, info.label,
+    info.note ? el("span", { class: "doworks-why" }, info.note) : null,
+    info.at ? el("span", { class: "doworks-at" }, short(info.at)) : null);
+}
 function doworksResolveAction(r, onRemoved) {
   const btn = el("button", { class: "note-flag", type: "button", title: "Отметить выполненным",
                              "aria-label": "Отметить выполненным" }, "✓");
@@ -2109,21 +2284,33 @@ function doworksResolveAction(r, onRemoved) {
 }
 function doworksPanel() {
   const selCh = new Set();
+  let view = "open";                                   // open — ждут; done — разобрано ✓
   const close = () => overlay.remove();
   const onEsc = e => { if (e.key === "Escape") { close(); document.removeEventListener("keydown", onEsc); } };
 
+  const views = el("div", { class: "seg", role: "group", "aria-label": "Какие отметки" });
   const chips = el("div", { class: "chips", role: "group", "aria-label": "Канал" });
+  const cap = el("p", { class: "cap" });
   const body = el("div", {});
   const overlay = el("div", { class: "modal-overlay", onclick: e => { if (e.target === overlay) close(); } },
-    el("div", { class: "modal modal-wide" },
+    el("div", { class: "modal modal-wide doworks-modal" },
       el("div", { class: "modal-head" }, el("h2", {}, "Доработки"),
         el("button", { class: "icon-btn", type: "button", "aria-label": "Закрыть", onclick: close }, "✕")),
-      el("p", { class: "cap" }, `Замечания, отмеченные ${org().doworks_by} как «не ошибка». «Выполнено» — когда разобрались, уйдёт из списка.`),
-      el("div", { class: "tools" }, chips),
+      cap,
+      el("div", { class: "tools" }, views, chips),
       el("div", { class: "modal-body" }, body)));
 
   const draw = () => {
-    const items = DATA.doworks || [];
+    const open = DATA.doworks || [], done = DATA.doworks_done || [];
+    const items = view === "done" ? done : open;
+    cap.textContent = view === "done"
+      ? "Разобранные отметки: «Пчёлка» нашла причину и исправила, проверила, что бот прав, или разбор закрыли вручную. Итог — в правой колонке."
+      : `Замечания, отмеченные ${org().doworks_by} как «не ошибка», которые ещё не разобраны до конца: что с каждой — в правой колонке. «Выполнено» — когда разобрались, уйдёт из списка.`;
+    views.textContent = "";
+    [["open", "Ждут", open.length], ["done", "Разобрано ✓", done.length]].forEach(([id, lab, n]) => {
+      views.append(el("button", { type: "button", "aria-pressed": String(view === id),
+        onclick: () => { view = id; selCh.clear(); draw(); } }, `${lab} · ${n}`));
+    });
     chips.textContent = "";
     DOWORKS_CH.forEach(([id, lab]) => {
       const n = items.filter(r => r.source.channel === id).length;
@@ -2134,13 +2321,14 @@ function doworksPanel() {
     const shown = items.filter(r => !selCh.size || selCh.has(r.source.channel));
     body.textContent = "";
     if (!shown.length) {
-      body.append(el("div", { class: "empty-box" },
-        items.length ? "Ничего не нашлось" : "Пока ничего не отмечено как «не ошибка»"));
+      body.append(el("div", { class: "empty-box" }, items.length ? "Ничего не нашлось"
+        : view === "done" ? "Разобранных отметок пока нет" : "Всё разобрано — открытых отметок нет"));
       return;
     }
+    const last = view === "done" ? "Итог разбора" : "Что с ней";
     body.append(el("div", { class: "tbl-wrap" }, el("table", { class: "ppl" },
-      el("thead", {}, el("tr", {}, ["Дата", "Студия", "Канал", "Клиент", "Что было / комментарий", "Отметил", ""]
-        .map(h => el("th", {}, h)))),
+      el("thead", {}, el("tr", {}, ["Дата", "Студия", "Канал", "Клиент", "Что было / комментарий", "Отметил", last,
+        ...(view === "done" ? [] : [""])].map(h => el("th", {}, h)))),
       el("tbody", {}, shown.map(r => el("tr", {},
         el("td", { "data-l": "Дата" }, short(r.source.day)),
         el("td", { "data-l": "Студия" }, r.source.studio),
@@ -2151,9 +2339,13 @@ function doworksPanel() {
           r.source.note ? el("div", { class: "doworks-orig" }, `«${r.source.note}»`) : null,
           el("div", { class: "doworks-comment" }, r.comment)),
         el("td", { "data-l": "Отметил" }, `${r.manager} · ${short(r.marked_at)}`),
-        el("td", { "data-l": "", class: "note-col" }, doworksResolveAction(r, () => {
+        el("td", { "data-l": last, class: "cmt" }, doworksStatus(view === "done" ? r.done : r.pchelka)),
+        view === "done" ? null : el("td", { "data-l": "", class: "note-col" }, doworksResolveAction(r, () => {
           const idx = DATA.doworks.indexOf(r);
           if (idx >= 0) DATA.doworks.splice(idx, 1);
+          // Закрытая вручную — сразу в «Разобрано», как будет и после следующей сборки
+          DATA.doworks_done = [{ ...r, done: { by: "manager", label: "✓ отмечено выполненным", note: "",
+                                               at: new Date().toISOString().slice(0, 10) } }, ...(DATA.doworks_done || [])];
           renderDoworksButton();
           draw();
         }))))))));
