@@ -1886,9 +1886,9 @@ function lkLegacyTiles(root, lk, days, t) {
 function lkOverview(lk, days) {
   const studio = state.studio, scope = studio || "all";
   const tot = lk.totals || {}, summary = lk.summary;
-  const accounts = tot.studios
-    ? sum((studio ? [studio] : lkStudios()).map(name => tot.studios[name]?.accounts ?? 0))
-    : studio ? null : tot.accounts;
+  // Общий итог совпадает со строкой «Всего», включая команду и аккаунты без студии.
+  const accounts = !studio ? tot.accounts
+    : tot.studios ? (tot.studios[studio]?.accounts ?? 0) : null;
   const current = summary?.current ? summary.current[scope] ?? 0 : null;
   const at = tot.on ? "На " + longDay(tot.on) : "На дату обновления";
   const date = periodCaption(days);
@@ -1932,7 +1932,7 @@ function lkOverview(lk, days) {
       now ? " · Уникальных посетителей: " + number(now.visits) : " · Нет данных за период"),
     el("div", { class: "grid2" },
       block("Личный кабинет",
-        tile({ label: "Клиенты с ЛК", value: number(accounts), sub: at }),
+        tile({ label: studio ? "Клиенты с ЛК" : "Пользователи ЛК", value: number(accounts), sub: at }),
         count("Новые регистрации", "joined", "В день визита · " + date),
         ratio("Охват ЛК", "account", "visits", "посетителей"),
         ratio("Конверсия в регистрацию", "joined", "eligible", "пришедших без ЛК")),
