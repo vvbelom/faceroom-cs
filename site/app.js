@@ -1842,6 +1842,107 @@ function lkBucket(days, studio = state.studio) {
   return { ...(b[studio || "all"] || { visits: 0, card: 0, expected: 0, filled: 0 }), regs: b.regs || 0 };
 }
 
+function lkLegacyTiles(root, lk, days, t) {
+  const before = prevDays(days), label = periodLabel();
+  const tb = lkTotals(before);
+  const b = lkBucket(days), bb = lkBucket(before);
+  const active = lkActive(days), activeBefore = lkActive(before);
+  const tot = lk.totals || {};
+  const users = lkUserStudios();
+  // Выбрана студия — её пользователи (кабинет версии 3), иначе — все пользователи кабинета
+  const own = state.studio && users ? (users[state.studio] || { accounts: 0, with_card: 0 }) : null;
+  const accounts = own ? own.accounts : tot.accounts, withCardNow = own ? own.with_card : tot.with_card;
+  const scopeLabel = state.studio ? (own ? `студия ${state.studio}` : "по сети — по студиям нет данных") : "по сети";
+  const where = state.studio ? "в студии" : (lkRegions().length ? "по сети и городам" : "по сети");
+  const regs = state.studio ? t.regs : (b ? b.regs : t.regs);
+  const regsBefore = state.studio ? tb.regs : (bb ? bb.regs : tb.regs);
+
+  // Плитки (заказчица, 01.12): кабинет за всё время, активные, регистрации и клиенты с карточкой — от разных клиентов
+  // за период, заполнение карточек — от тех, у кого их ещё не было. Оценки из кабинета — в «Отзывах».
+  // Заполнение — тоже от разных клиентов (готовые числа кабинета за день, неделю, месяц): до 18.12 плитка складывала
+  // дни, то есть считала визиты, а соседние — людей, и заказчица спросила: «2600 человек посетили студии за выбранный
+  // период? или 3382?». Период без готовых чисел — по визитам, так и подписано.
+  const fill = b ? { filled: b.filled, expected: b.expected, of: "разных клиентов" } : { filled: t.filled, expected: t.expected, of: "визитов" };
+  const fillBefore = b ? (bb && bb.expected ? pct(bb.filled, bb.expected) : null) : (tb.expected ? pct(tb.filled, tb.expected) : null);
+  root.append(el("div", { class: "tiles six" },
+    tile({ label: "Пользователи кабинета", value: accounts !== undefined ? String(accounts) : "—",
+           sub: `зарегистрированы за всё время${tot.on ? ` · на ${short(tot.on)}` : ""} · ${scopeLabel}` }),
+    tile({ label: "С карточкой рекомендаций", key: "--primary", value: fmtPct(pct(withCardNow || 0, accounts || 0)),
+           sub: accounts ? `${withCardNow || 0} из ${accounts} пользователей кабинета · карточка не старше ${lk.with_card_days || 120} дн.` : "пользователей пока нет" }),
+    tile({ label: "Активные в кабинете", value: active === null ? "—" : String(active),
+           sub: active === null ? "нет данных" : `${plural(active, "клиент заходил", "клиента заходили", "клиентов заходили")} · ${state.studio ? `студия ${state.studio}` : "по всей сети"}`,
+           delta: { now: active, before: activeBefore, unit: "pct", better: "up", label } }),
+    tile({ label: "Регистрации за период", key: "--calls", value: b ? fmtPct(pct(regs, b.visits)) : String(regs),
+           sub: b ? `${regs} ${plural(regs, "регистрация", "регистрации", "регистраций")} · от ${b.visits} разных клиентов ${where}` : "регистраций в кабинете",
+           delta: { now: regs, before: regsBefore, unit: "pct", better: "up", label } }),
+    tile({ label: "Клиенты с карточкой", key: "--accent", value: b ? fmtPct(pct(b.card, b.visits)) : "—",
+           sub: b ? `${b.card} из ${b.visits} разных клиентов — карточка была или её заполнили` : "нет данных",
+           delta: { now: b ? pct(b.card, b.visits) : null, before: bb ? pct(bb.card, bb.visits) : null, unit: "pp", better: "up", label } }),
+    tile({ label: "Заполнение карточек", key: "--messages", value: fmtPct(pct(fill.filled, fill.expected)),
+           sub: fill.expected ? `${fill.filled} из ${fill.expected} ${fill.of} — у кого карточки ещё не было` : "нет данных",
+           delta: { now: pct(fill.filled, fill.expected), before: fillBefore, unit: "pp", better: "up", label } })));
+}
+
+function lkOverview(lk, days) {
+  const studio = state.studio, scope = studio || "all";
+  const tot = lk.totals || {}, summary = lk.summary;
+  const accounts = tot.studios
+    ? sum((studio ? [studio] : lkStudios()).map(name => tot.studios[name]?.accounts ?? 0))
+    : studio ? null : tot.accounts;
+  const current = summary?.current ? summary.current[scope] ?? 0 : null;
+  const at = tot.on ? "На " + longDay(tot.on) : "На дату обновления";
+  const date = periodCaption(days);
+  function read(range) {
+    const rows = summary?.periods?.[range[0] + ":" + range[range.length - 1]];
+    if (rows?.all) return rows[scope] || { visits: 0, cards: 0, joined: 0, account: 0, eligible: 0, card: 0, filled: 0, expected: 0 };
+    return null;
+  }
+  const now = read(days);
+  const partial = isMonthly(state.period) ? days.at(-1) !== lastOfMonth(days[0].slice(0, 7))
+    : state.period !== "1d" && days.length < 7;
+  const previous = prevDays(days);
+  const compare = partial ? previous.slice(0, days.length) : previous;
+  const pending = Object.entries(lk.pending || {}).some(([s, ds]) =>
+    (!studio || studio === s) && ds.some(d => days.includes(d) || compare.includes(d)));
+  const prev = pending || (partial && compare.length < days.length) ? null : read(compare);
+  const label = "к " + periodCaption(compare);
+  const number = n => n == null ? "—" : n.toLocaleString("ru-RU");
+  const count = (title, key, sub) => tile({ label: title, value: number(now?.[key]), sub,
+    delta: { now: now?.[key] ?? null, before: prev?.[key], unit: "pct", better: "up", label } });
+  function ratio(title, key, base, who) {
+    const rate = row => row?.[key] == null ? null : pct(row[key], row[base]);
+    return tile({ label: title, value: fmtPct(rate(now)),
+      sub: now?.[key] == null ? "Нет данных" : now[base] ? number(now[key]) + " из " + number(now[base]) + " " + who
+        : base === "visits" || !now.visits ? "Нет посетителей" : base === "eligible" ? "У всех уже был ЛК" : "Всем хватало действующей карточки",
+      delta: { now: rate(now), before: rate(prev), unit: "pp", better: "up", label } });
+  }
+  function block(title, ...items) {
+    items.forEach((item, index) => {
+      const value = item.querySelector(".val");
+      const line = el("div", { class: "lk-value-line" });
+      value.replaceWith(line);
+      line.append(value, el("span", { class: index ? "lk-period" : "lk-period lk-total" },
+        index ? "За период" : "Всего"));
+    });
+    return el("section", { class: "card" }, el("h2", {}, title),
+      el("div", { class: "lk-metrics" }, items));
+  }
+  return el("div", { class: "lk-overview" },
+    el("p", { class: "cap" }, studio || lkAllLabel(), " · ", date,
+      now ? " · Уникальных посетителей: " + number(now.visits) : " · Нет данных за период"),
+    el("div", { class: "grid2" },
+      block("Личный кабинет",
+        tile({ label: "Клиенты с ЛК", value: number(accounts), sub: at }),
+        count("Новые регистрации", "joined", "В день визита · " + date),
+        ratio("Охват ЛК", "account", "visits", "посетителей"),
+        ratio("Конверсия в регистрацию", "joined", "eligible", "пришедших без ЛК")),
+      block("Карточки рекомендаций",
+        tile({ label: "Клиенты с актуальной карточкой", value: number(current), sub: at + " · до " + (lk.with_card_days || 120) + " дней" }),
+        count("Заполнено карточек", "cards", "К визитам за " + date),
+        ratio("Охват рекомендациями", "card", "visits", "посетителей"),
+        ratio("Выполнение по заполнению", "filled", "expected", "клиентов без карточки"))));
+}
+
 function lkRatings(days, studio = state.studio) {
   const counts = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
   const list = [];
@@ -1962,44 +2063,11 @@ function viewLk(root) {
     root.append(el("div", { class: "empty-box" }, "Данных личного кабинета пока нет — раздел заполнится со следующим обновлением."));
     return;
   }
-  const days = periodDays(), before = prevDays(days), label = periodLabel();
-  const t = lkTotals(days), tb = lkTotals(before);
-  const b = lkBucket(days), bb = lkBucket(before);
-  const active = lkActive(days), activeBefore = lkActive(before);
-  const tot = lk.totals || {};
-  const users = lkUserStudios();
-  // Выбрана студия — её пользователи (кабинет версии 3), иначе — все пользователи кабинета
-  const own = state.studio && users ? (users[state.studio] || { accounts: 0, with_card: 0 }) : null;
-  const accounts = own ? own.accounts : tot.accounts, withCardNow = own ? own.with_card : tot.with_card;
-  const scopeLabel = state.studio ? (own ? `студия ${state.studio}` : "по сети — по студиям нет данных") : "по сети";
-  const where = state.studio ? "в студии" : (lkRegions().length ? "по сети и городам" : "по сети");
-  const regs = state.studio ? t.regs : (b ? b.regs : t.regs);
-  const regsBefore = state.studio ? tb.regs : (bb ? bb.regs : tb.regs);
-
-  // Плитки (заказчица, 01.12): кабинет за всё время, активные, регистрации и клиенты с карточкой — от разных клиентов
-  // за период, заполнение карточек — от тех, у кого их ещё не было. Оценки из кабинета — в «Отзывах».
-  // Заполнение — тоже от разных клиентов (готовые числа кабинета за день, неделю, месяц): до 18.12 плитка складывала
-  // дни, то есть считала визиты, а соседние — людей, и заказчица спросила: «2600 человек посетили студии за выбранный
-  // период? или 3382?». Период без готовых чисел — по визитам, так и подписано.
-  const fill = b ? { filled: b.filled, expected: b.expected, of: "разных клиентов" } : { filled: t.filled, expected: t.expected, of: "визитов" };
-  const fillBefore = b ? (bb && bb.expected ? pct(bb.filled, bb.expected) : null) : (tb.expected ? pct(tb.filled, tb.expected) : null);
-  root.append(el("div", { class: "tiles six" },
-    tile({ label: "Пользователи кабинета", value: accounts !== undefined ? String(accounts) : "—",
-           sub: `зарегистрированы за всё время${tot.on ? ` · на ${short(tot.on)}` : ""} · ${scopeLabel}` }),
-    tile({ label: "С карточкой рекомендаций", key: "--primary", value: fmtPct(pct(withCardNow || 0, accounts || 0)),
-           sub: accounts ? `${withCardNow || 0} из ${accounts} пользователей кабинета · карточка не старше ${lk.with_card_days || 120} дн.` : "пользователей пока нет" }),
-    tile({ label: "Активные в кабинете", value: active === null ? "—" : String(active),
-           sub: active === null ? "нет данных" : `${plural(active, "клиент заходил", "клиента заходили", "клиентов заходили")} · ${state.studio ? `студия ${state.studio}` : "по всей сети"}`,
-           delta: { now: active, before: activeBefore, unit: "pct", better: "up", label } }),
-    tile({ label: "Регистрации за период", key: "--calls", value: b ? fmtPct(pct(regs, b.visits)) : String(regs),
-           sub: b ? `${regs} ${plural(regs, "регистрация", "регистрации", "регистраций")} · от ${b.visits} разных клиентов ${where}` : "регистраций в кабинете",
-           delta: { now: regs, before: regsBefore, unit: "pct", better: "up", label } }),
-    tile({ label: "Клиенты с карточкой", key: "--accent", value: b ? fmtPct(pct(b.card, b.visits)) : "—",
-           sub: b ? `${b.card} из ${b.visits} разных клиентов — карточка была или её заполнили` : "нет данных",
-           delta: { now: b ? pct(b.card, b.visits) : null, before: bb ? pct(bb.card, bb.visits) : null, unit: "pp", better: "up", label } }),
-    tile({ label: "Заполнение карточек", key: "--messages", value: fmtPct(pct(fill.filled, fill.expected)),
-           sub: fill.expected ? `${fill.filled} из ${fill.expected} ${fill.of} — у кого карточки ещё не было` : "нет данных",
-           delta: { now: pct(fill.filled, fill.expected), before: fillBefore, unit: "pp", better: "up", label } })));
+  const days = periodDays(), t = lkTotals(days);
+  const tot = lk.totals || {}, users = lkUserStudios();
+  const ready = lk.summary?.current?.all != null && lk.summary?.periods;
+  if (ready) root.append(lkOverview(lk, days));
+  else lkLegacyTiles(root, lk, days, t);
 
   const cap = `${state.studio || lkAllLabel()} · ${periodCaption(days)}`;
 
@@ -2176,12 +2244,14 @@ function viewLk(root) {
     `Визиты из YClients ещё догружаются: ${pending.map(([s, ds]) => `${s} — ${ds.length} ${plural(ds.length, "день", "дня", "дней")}`).join(", ")}. ` +
     "За эти дни визиты пока неполные — цифры появятся со следующим обновлением."));
   root.append(el("div", { class: "note-box" },
-    "Плитки «Регистрации за период», «Клиенты с карточкой» и «Заполнение карточек» — разные клиенты за период: кто пришёл несколько раз, " +
-    "считается один раз. В графиках и таблицах ниже — визиты: клиенты с визитом «клиент пришёл» в YClients по дням, за неделю и месяц дни " +
+    ready ? "В сводке охват и выполнение считаются по разным клиентам. Регистрация учитывается в день визита в выбранную студию. " +
+    "Охват ЛК учитывает тех, у кого кабинет был хотя бы в один из дней визита. Карточки относятся к студии и дате записи. "
+    : "В верхних плитках каждый клиент учитывается один раз за период. ",
+    "В графиках и таблицах — визиты: клиенты с визитом «клиент пришёл» в YClients по дням, за неделю и месяц дни " +
     "складываются (клиент, который пришёл дважды, — два визита). «Уже с карточкой» — у клиента была карточка рекомендаций " +
     `с прошлого визита не старше ${lk.with_card_days || 120} дней: новую ему не заполняют. «Заполнение» — у кого карточки не было и к этому визиту её ` +
     "заполнили (в том числе позже — цифры прошлых дней уточняются). " +
-    "Регистрации по студии — по первой карточке клиента в YClients, «Уже в кабинете» и «Зарегистрировались» — пришедшие до и после визита. " +
+    "В подробных графиках регистрации относятся к первой карточке клиента в YClients. В таблице «Зарегистрировались» учитывает и регистрации позже дня визита. " +
     "По экспертам — сотрудник записи, только эксперты по лицу: эксперты по телу карточки не заполняют; клиент, который был у двух сотрудников, засчитан каждому. " +
     "«Пользователи кабинета» — все зарегистрированные за всё время по последний день данных, по студии последнего визита; «Активные» — кто заходил " +
     "в кабинет за период (каждый зарегистрированный хотя бы раз заходил). Оценки визитов из кабинета — в разделе «Отзывы»."));
