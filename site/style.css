@@ -433,3 +433,11 @@ details.fold > .fold-body .card { box-shadow: none; border: 1px solid var(--line
 tr.sub-row td { background: var(--card-2); }
 ul.miss { margin: 6px 0 4px; padding: 0; list-style: none; display: grid; gap: 4px; font-size: 13px; }
 ul.miss .miss-day { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* Клиника: «Задачи менеджеру» — проверка отметок (вкладка «Администраторы») */
+#tasks-check .tc-h { font-size: 14px; font-weight: 600; margin: 16px 0 6px; }
+#tasks-check .tc-list { list-style: none; margin: 0 0 10px; padding: 0; font-size: 13px; }
+#tasks-check .tc-list li { padding: 7px 0; border-top: 1px solid var(--line, #eee); }
+#tasks-check .tc-at { color: var(--muted); font-variant-numeric: tabular-nums; }
+#tasks-check .tc-why { color: var(--ink-2); margin-top: 2px; }
+#tasks-check .tc-warn-n { color: #b45309; }

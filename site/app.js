@@ -1647,10 +1647,52 @@ function adminIssuesCard(r) {
   return card;
 }
 
+// ── Клиника: «Задачи менеджеру» — проверка отметок по звонкам и сообщениям ─────
+// Просьба Евгении 18.12.2026: менеджер нажал «Выполнено» — был ли на самом деле звонок или
+// сообщение. Каждое утро бот (cs_dashboard/task_check.py) сверяет отметки менеджеров в кабинете
+// со звонками клиники и сообщениями менеджеров в WhatsApp и Telegram клиники за неделю до
+// отметки; здесь — сводка за 30 дней (DATA.tasks), подробности — у самих задач в кабинете.
+function tasksCheckCard() {
+  const t = DATA && DATA.tasks;
+  if (!t || !(t.managers || []).length) return null;
+  const card = el("div", { class: "card people", id: "tasks-check" });
+  const cell = (label, v) => el("td", { "data-l": label }, v);
+  const rows = t.managers.map(m => el("tr", {},
+    el("td", { "data-l": "Менеджер", class: "who" }, m.name,
+      el("span", { class: "nm" }, [m.closed ? `закрыто ${m.closed}` : "", m.cancelled ? `отменено ${m.cancelled}` : "",
+                                   m.contacts ? `«связались» ${m.contacts}` : ""].filter(Boolean).join(" · "))),
+    cell("Проверено отметок", String(m.checked)),
+    cell("✓ Подтверждено", `${m.ok}${m.checked ? ` · ${Math.round(100 * m.ok / m.checked)}%` : ""}`),
+    cell("⚠ Не нашлось", m.warn ? el("b", { class: "tc-warn-n" }, String(m.warn)) : "0"),
+    cell("? Нет данных", String(m.nodata))));
+  card.append(el("div", { class: "card-head" }, el("h2", {}, "Задачи менеджеру — проверка отметок")),
+    el("p", { class: "cap" }, `за ${t.days} дней (${short(t.from)} — ${short(t.to)}) · отметки «позвонил», «написал», ` +
+      "«запись сделана» и закрытия задач кабинета против звонков клиники и сообщений менеджеров в WhatsApp и Telegram клиники"),
+    el("div", { class: "tbl-wrap" }, el("table", { class: "ppl" },
+      el("thead", {}, el("tr", {}, ["Менеджер", "Проверено", "✓ Подтверждено", "⚠ Не нашлось", "? Нет данных"].map(h => el("th", {}, h)))),
+      el("tbody", {}, rows))));
+  const warn = t.warn || [];
+  if (warn.length) {
+    const kind = k => (t.kinds && t.kinds[k]) || "";
+    card.append(el("h3", { class: "tc-h" }, `Не нашлось — ${warn.length}`),
+      el("ul", { class: "tc-list" }, warn.slice(0, 40).map(w => el("li", {},
+        el("span", { class: "tc-at" }, `${short(w.at.slice(0, 10))} ${w.at.slice(11, 16)}`), " · ", w.who, " · ",
+        el("b", {}, w.title || kind(w.kind)), el("div", { class: "tc-why" }, w.text)))));
+    if (warn.length > 40) card.append(el("p", { class: "cap" }, `и ещё ${warn.length - 40} — все в кабинете.`));
+  }
+  card.append(el("p", { class: "cap" }, "Звонок — исходящий на номер пациента (и недозвон) или отвеченный входящий от него; " +
+    "сообщение — ручное сообщение менеджера в канале клиники (без рассылок и уведомлений); ищем за 7 дней до отметки. " +
+    "Не видно звонков с личных телефонов, СМС и Telegram без номера — такое «не нашлось» уточните у менеджера. ",
+    t.admin_url ? el("a", { href: t.admin_url, target: "_blank", rel: "noopener" }, "Кабинет → Задачи → «Не подтверждено»") : ""));
+  return card;
+}
+
 function viewAdmins(root) {
+  const tasksCard = org().id === "metod" ? tasksCheckCard() : null;
   if (!shiftData()) {
     root.append(el("div", { class: "empty-box" },
       "График администраторов из YClients пока не загружен — раздел заполнится со следующим обновлением данных."));
+    if (tasksCard) root.append(tasksCard);
     return;
   }
   const days = periodDays();
@@ -1704,6 +1746,7 @@ function viewAdmins(root) {
     `Строка «${allLabel()}»${single ? "" : " или студии"} — все дни периода, для сравнения. ` +
     `⚠ — показатель заметно хуже среднего ${single ? "по клинике" : "по всей сети"} (${WARN_PP} п.п. и больше для долей, ${WARN_RESP_MIN} мин и больше ` +
     (single ? "для времени ответа)." : "для времени ответа) — сравнение всегда со всей сетью, даже если выше выбрана одна студия.")));
+  if (tasksCard) root.append(tasksCard);
 }
 
 // ── Раздел «Личный кабинет» ────────────────────────────────────────────────
