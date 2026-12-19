@@ -2225,56 +2225,45 @@ function lkUsage(body, lk, ds, graph) {
       lkInfo("Интерес к рекомендациям","Среди пользователей с карточкой на конец периода — те, кто открывал экран отдельной рекомендации за выбранные даты. Номер карточки и прочтение не фиксируются."))));
 }
 
-function lkContacts(lk, ds, people, mode) {
-  const first=mode==="first";
-  const title=first?"Регистрации без подтверждённого первого визита":"Карточки рекомендаций";
+function lkContacts(days, people, mode) {
+  const unlinked=mode==="unlinked";
+  const title=unlinked?"Без привязки к студии":"Без актуальной карточки";
   const dialog=el("dialog",{class:"lk-clients","aria-label":title});
-  const options = (label,items) => el("select",{"aria-label":label},Object.entries(items).map(([key,text])=>el("option",{value:key},text)));
-  const group=options("Группа",first?{all:"Все",free:"Без записи",booked:"Есть запись",unlinked:"Без привязки",unknown:"Не проверено"}:
-    {missing:"Без актуальной карточки",card:"С карточкой",face:"Посещали лицо",body:"Только тело",first:"Ещё не были",unlinked:"Без привязки",unknown:"Не проверено"});
-  const when=options("Ближайшая запись",{all:"Все даты",today:"Сегодня",tomorrow:"Завтра",week:"Ближайшие 7 дней"});
-  const status=options("Состояние карточки",{all:"Все карточки",never:"Не было",expired:"Устарела"});
+  const options=unlinked?{period:"Регистрация за период",all:"За всё время"}:
+    {all:"Все без актуальной карточки",never:"Карточки не было",expired:"Карточка устарела"};
+  const filter=el("select",{"aria-label":unlinked?"Дата регистрации":"Состояние карточки"},
+    Object.entries(options).map(([key,text])=>el("option",{value:key},text)));
   const query=el("input",{type:"search",placeholder:"Имя или телефон","aria-label":"Имя или телефон"});
   const out=el("div",{class:"lk-results"});
-  const stamp=isoDate=>isoDate?isoDate.slice(0,10).split("-").reverse().join(".")+" "+isoDate.slice(11,16):"—";
-  const shortStudio=s=>({none:"Без привязки",other:"Другие студии"}[s]||s);
-  const base=first?people.filter(p=>ds.includes(p.registered)&&!p.last&&["first","unknown","unlinked"].includes(p.status)):people;
-  const date=new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Moscow"}).format(new Date());
-  group.value=first?"all":mode;
+  const stamp=d=>d?d.slice(0,10).split("-").reverse().join("."):"—";
+  const base=people.filter(p=>unlinked?p.studio==="none":!p.hasCard);
+  const head=unlinked?["Клиент","Регистрация"]:["Клиент","Регистрация","Студия ЛК","Карточка"];
   function draw(){
     const term=query.value.toLowerCase().trim(),digits=term.replace(/\D/g,"");
     const rows=[];
-    status.hidden=group.value==="card";
     for(const p of base){
+      if(filter.value==="period"&&!days.includes(p.registered))continue;
+      if(filter.value==="never"&&p.last_card || filter.value==="expired"&&!p.last_card)continue;
       const phone=String(p.phone||""), name=String(p.name||"");
       if(term&&!name.toLowerCase().includes(term)&&!(digits&&phone.replace(/\D/g,"").includes(digits)))continue;
-      const next=p.next, d=next?.at?.slice(0,10);
-      const check=p.status==="first"?(next?"booked":"free"):p.status;
-      if(first){
-        if(group.value!=="all"&&check!==group.value)continue;
-      }else{
-        if(group.value==="missing"?p.segment==="card":p.segment!==group.value)continue;
-        if(!status.hidden&&status.value!=="all"&&(p.last_card?"expired":"never")!==status.value)continue;
-        if(when.value!=="all"&&(!d||!(when.value==="week"?d>=date&&d<=addDays(date,6):d===addDays(date,when.value==="today"?0:1))))continue;
-      }
       const copy=el("button",{class:"as-table",type:"button",title:"Скопировать номер",onclick:async()=>{
         try{await navigator.clipboard.writeText(phone);copy.textContent=phone+" ✓";}catch{window.getSelection().selectAllChildren(copy);}
       }},phone);
       const contact=el("div",{},name||"Без имени",el("br"),phone?copy:"—");
-      const appointment=next?stamp(next.at)+" · "+shortStudio(next.studio):p.visit_skipped?"Не запрашивали":["unknown","unlinked"].includes(p.status)?"Неизвестно":"Нет записи";
-      const head=first?["Клиент","Регистрация","Студия ЛК","Ближайшая запись","Статус"]:["Клиент","Последний визит","Ближайшая запись","Эксперт","Карточка"];
-      const values=first?[contact,short(p.registered),shortStudio(p.studio),appointment,{free:"Без записи",booked:"Есть запись",unlinked:"Без привязки",unknown:"Не проверено"}[check]]:
-        [contact,p.last?stamp(p.last):p.status==="first"?"Не было":"Неизвестно",appointment,next?.expert||"—",p.segment==="card"?"Актуальна":p.last_card?"Устарела":"Не было"];
+      const values=[contact,stamp(p.registered)];
+      if(!unlinked)values.push(({none:"Без привязки",other:"Другие студии"}[p.studio]||p.studio),
+        p.last_card?"Устарела · от "+stamp(p.last_card):"Не было");
       rows.push(el("tr",{},values.map((v,i)=>el("td",{"data-l":head[i]},v))));
     }
-    out.replaceChildren(el("p",{class:"cap"},"Найдено "+rows.length),rows.length?table(first?["Клиент","Регистрация","Студия ЛК","Ближайшая запись","Статус"]:["Клиент","Последний визит","Ближайшая запись","Эксперт","Карточка"],rows):el("p",{},"Нет совпадений"));
+    const dates=filter.value==="period"?" · "+periodCaption(days):"";
+    out.replaceChildren(el("p",{class:"cap"},"Найдено "+rows.length+dates),rows.length?table(head,rows):el("p",{},"Нет совпадений"));
   }
-  for(const node of [query,group,when,status])node.addEventListener("input",draw);
+  for(const node of [query,filter])node.addEventListener("input",draw);
+  const help=unlinked?"В ЛК нет связи с карточкой клиента в YClients. Это не означает, что у клиента нет визитов или записи. Период относится к дате регистрации.":
+    "Все клиенты ЛК без действующей карточки на дату отчёта, включая просроченные. Сотрудники в списки контактов не входят.";
   dialog.append(el("button",{class:"lk-close",type:"button","aria-label":"Закрыть",onclick:()=>dialog.close()},"×"),
-    el("h2",{},title,lkInfo(title,first?"Включены регистрации за период. Без привязки или без ответа системы нельзя подтвердить отсутствие визитов. Студия ЛК может отличаться от студии записи.":"Показаны ближайшие записи на момент проверки. Если есть визит и актуальная карточка, будущие записи не запрашиваем. Сотрудники исключены. Только тело — не было подтверждённых процедур по лицу.")),
-    el("p",{class:"cap"},first?"Регистрация за "+periodCaption(ds)+" · ":"","Сводка на "+stamp(lk.generated_at)+" МСК"),
-    el("div",{class:"lk-search"},query,group,first?null:[status,when]),out,
-    el("p",{class:"cap"},"Записи проверяются на 6 месяцев вперёд. ",first?"Перед звонком проверьте актуальную запись и согласие на связь.":"Перед визитом проверьте актуальные сведения в YClients."));
+    el("h2",{},title,lkInfo(title,help)),el("div",{class:"lk-search"},query,filter),out,
+    el("p",{class:"cap"},"Перед звонком проверьте запись в YClients и согласие на связь."));
   dialog.onclose=()=>dialog.remove();
   document.body.append(dialog);draw();dialog.showModal();
 }
@@ -2307,23 +2296,14 @@ function lkComposition(body,lk,days) {
   const studio=state.studio,tot=lk.totals||{},users=tot.studios||{};
   const scope=studio?users[studio]||{}:tot;
   const n=scope.accounts||0,withCard=scope.with_card||0;
+  const on=tot.on||lk.to, oldest=addDays(on,-(lk.with_card_days||120));
   const people=lk.contacts?.filter(p=>!studio||p.studio===studio).map(p=>({...p,
-    segment:p.last_card&&p.last_card>=addDays(tot.on,-(lk.with_card_days||120))?"card":p.status}));
-  const open=k=>people?()=>lkContacts(lk,days,people,k):null;
+    hasCard:!!p.last_card&&p.last_card>=oldest&&p.last_card<=on}));
+  const open=k=>people?()=>lkContacts(days,people,k):null;
   const button=(label,k)=>people?el("button",{type:"button",class:"lk-list",onclick:open(k)},label+" →"):null;
-  const missing=n-withCard, team=users.team||{};
-  const teamMissing=studio?0:(team.accounts||0)-(team.with_card||0);
-  const items=[["С карточкой",withCard,"var(--lk-purple)",open("card")],
-    ["Без карточки",missing,people?null:"var(--axis)",open("missing"),people?"subtotal":""]];
-  if(people){
-    for(const [k,name,color] of [["face","Посещали лицо","#337bda"],["body","Только тело","#46aabb"],
-        ["first","Ещё не были","#94a8be"],["unlinked","Без привязки","#c1cbd9"],["unknown","Не проверено","#8b879d"]]){
-      const size=people.filter(p=>p.segment===k).length;
-      if(size)items.push([name,size,color,open(k),"child"]);
-    }
-    if(teamMissing)items.push(["Команда",teamMissing,"#dbe1ec",null,"child"]);
-  }
-  const cards=lkPanel("Актуальная карточка рекомендаций","В центре — доля пользователей ЛК с действующей карточкой. Без карточки — включая просроченные. Если посещали лицо и тело, учитываем в группе лица. Сотрудники в списки контактов не входят.",
+  const items=[["С карточкой",withCard,"var(--lk-purple)"],
+    ["Без актуальной карточки",n-withCard,"#94a8be",open("missing")]];
+  const cards=lkPanel("Актуальная карточка рекомендаций","В центре — доля пользователей ЛК с действующей карточкой. В итогах сети учтены сотрудники, в списках контактов их нет.",
     lkDonut(n,fmtPct(pct(withCard,n)),"с карточкой",items),
     el("p",{class:"cap"},"Срок действия — "+(lk.with_card_days||120)+" дней. Доли от всех пользователей ЛК."),
     button("Клиенты без актуальной карточки","missing"));
@@ -2344,11 +2324,10 @@ function lkComposition(body,lk,days) {
     }
     compose(false);
     grid.append(lkPanel("Пользователи ЛК","Все аккаунты, включая сотрудников и пользователей без привязки. Студию передаёт ЛК по последнему визиту либо по первой связанной карточке YClients.",pie,
-      button("Зарегистрировались без первого визита","first")));
-  }else if(people)cards.append(button("Зарегистрировались без первого визита","first"));
+      button("Без привязки к студии","unlinked")));
+  }
   grid.append(cards);
   body.append(el("h2",{class:"lk-heading"},"Состав пользователей · на "+short(tot.on||lk.to)),grid);
-  if(people?.some(p=>p.status==="unknown"&&!p.visit_skipped))body.append(el("p",{class:"cap"},"Не все визиты проверены. Неизвестный статус не означает отсутствия записи."));
 }
 function lkDashboard(body,lk,days){
   body.classList.add("lk-dashboard");
