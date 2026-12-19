@@ -2261,7 +2261,7 @@ function lkContacts(lk, ds, people, mode) {
         try{await navigator.clipboard.writeText(phone);copy.textContent=phone+" ✓";}catch{window.getSelection().selectAllChildren(copy);}
       }},phone);
       const contact=el("div",{},name||"Без имени",el("br"),phone?copy:"—");
-      const appointment=next?stamp(next.at)+" · "+shortStudio(next.studio):["unknown","unlinked"].includes(p.status)?"Неизвестно":"Нет записи";
+      const appointment=next?stamp(next.at)+" · "+shortStudio(next.studio):p.visit_skipped?"Не запрашивали":["unknown","unlinked"].includes(p.status)?"Неизвестно":"Нет записи";
       const head=first?["Клиент","Регистрация","Студия ЛК","Ближайшая запись","Статус"]:["Клиент","Последний визит","Ближайшая запись","Эксперт","Карточка"];
       const values=first?[contact,short(p.registered),shortStudio(p.studio),appointment,{free:"Без записи",booked:"Есть запись",unlinked:"Без привязки",unknown:"Не проверено"}[check]]:
         [contact,p.last?stamp(p.last):p.status==="first"?"Не было":"Неизвестно",appointment,next?.expert||"—",p.segment==="card"?"Актуальна":p.last_card?"Устарела":"Не было"];
@@ -2271,7 +2271,7 @@ function lkContacts(lk, ds, people, mode) {
   }
   for(const node of [query,group,when,status])node.addEventListener("input",draw);
   dialog.append(el("button",{class:"lk-close",type:"button","aria-label":"Закрыть",onclick:()=>dialog.close()},"×"),
-    el("h2",{},title,lkInfo(title,first?"Включены регистрации за период. Без привязки или без ответа системы нельзя подтвердить отсутствие визитов. Студия ЛК может отличаться от студии записи.":"Показаны ближайшие записи на момент проверки. Сотрудники исключены. Только тело — не было подтверждённых процедур по лицу.")),
+    el("h2",{},title,lkInfo(title,first?"Включены регистрации за период. Без привязки или без ответа системы нельзя подтвердить отсутствие визитов. Студия ЛК может отличаться от студии записи.":"Показаны ближайшие записи на момент проверки. Если есть визит и актуальная карточка, будущие записи не запрашиваем. Сотрудники исключены. Только тело — не было подтверждённых процедур по лицу.")),
     el("p",{class:"cap"},first?"Регистрация за "+periodCaption(ds)+" · ":"","Сводка на "+stamp(lk.generated_at)+" МСК"),
     el("div",{class:"lk-search"},query,group,first?null:[status,when]),out,
     el("p",{class:"cap"},"Записи проверяются на 6 месяцев вперёд. ",first?"Перед звонком проверьте актуальную запись и согласие на связь.":"Перед визитом проверьте актуальные сведения в YClients."));
@@ -2348,7 +2348,7 @@ function lkComposition(body,lk,days) {
   }else if(people)cards.append(button("Зарегистрировались без первого визита","first"));
   grid.append(cards);
   body.append(el("h2",{class:"lk-heading"},"Состав пользователей · на "+short(tot.on||lk.to)),grid);
-  if(people?.some(p=>p.status==="unknown"))body.append(el("p",{class:"cap"},"Не все визиты проверены. Неизвестный статус не означает отсутствия записи."));
+  if(people?.some(p=>p.status==="unknown"&&!p.visit_skipped))body.append(el("p",{class:"cap"},"Не все визиты проверены. Неизвестный статус не означает отсутствия записи."));
 }
 function lkDashboard(body,lk,days){
   body.classList.add("lk-dashboard");
