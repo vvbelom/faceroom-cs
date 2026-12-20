@@ -1883,6 +1883,19 @@ function lkLegacyTiles(root, lk, days, t) {
            delta: { now: pct(fill.filled, fill.expected), before: fillBefore, unit: "pp", better: "up", label } })));
 }
 
+function lkRegistrations(lk, days, studio = state.studio) {
+  if (!days.length || days.some(d => lk.days?.[d]?.registrations == null)) return null;
+  return sum(days.map(d => studio ? lk.days[d].studios?.[studio]?.registrations ?? 0 : lk.days[d].registrations));
+}
+const lkRegistrationHelp = "Все новые аккаунты по дате регистрации, включая онлайн. В сети учтены и пользователи без привязки. Студия регистрации определяется по первой связанной карточке YClients.";
+function lkRule(lk, days) {
+  const start = lk.summary.periods[days[0]+":"+days.at(-1)]?.all?.windowFrom;
+  if (!start || days.at(-1)<start) return "В день визита";
+  return days[0]>=start ? "За 24 ч с начала визита" : "До "+short(start)+" — в день визита, с "+short(start)+" — за 24 ч";
+}
+function lkConversionHelp(lk,days) {
+  return "Конверсия среди пришедших без ЛК. "+lkRule(lk,days)+". При расчёте за 24 часа учитываем регистрацию с начала визита, в том числе на следующий день. Если визитов несколько, регистрацию относим к последнему перед ней. Пока не прошли сутки, результат предварительный.";
+}
 function lkOverview(lk, days) {
   const studio = state.studio, scope = studio || "all";
   const tot = lk.totals || {}, summary = lk.summary;
@@ -1906,15 +1919,19 @@ function lkOverview(lk, days) {
     (!studio || studio === s) && ds.some(d => days.includes(d) || compare.includes(d)));
   const prev = pending || (partial && compare.length < days.length) ? null : read(compare);
   const label = "к " + periodCaption(compare);
+  const regs = lkRegistrations(lk,days);
+  const rule = lkRule(lk,days);
   const number = n => n == null ? "—" : n.toLocaleString("ru-RU");
   const count = (title, key, sub) => tile({ label: title, value: number(now?.[key]), sub,
     delta: { now: now?.[key] ?? null, before: prev?.[key], unit: "pct", better: "up", label } });
   function ratio(title, key, base, who) {
     const rate = row => row?.[key] == null ? null : pct(row[key], row[base]);
-    return tile({ label: title, value: fmtPct(rate(now)),
-      sub: now?.[key] == null ? "Нет данных" : now[base] ? number(now[key]) + " из " + number(now[base]) + " " + who
+    const item = tile({ label: title, value: fmtPct(rate(now)),
+      sub: key==="joined" && now?.missingTime ? "Нет времени части визитов" : now?.[key] == null ? "Нет данных" : now[base] ? number(now[key]) + " из " + number(now[base]) + " " + who
         : base === "visits" || !now.visits ? "Нет посетителей" : base === "eligible" ? "У всех уже был ЛК" : "Всем хватало действующей карточки",
-      delta: { now: rate(now), before: rate(prev), unit: "pp", better: "up", label } });
+      delta: { now: rate(now), before: key==="joined" && rule!==lkRule(lk,compare) ? null : rate(prev), unit: "pp", better: "up", label } });
+    if (key==="joined") item.append(el("div",{class:"sub"},rule,now?.provisional?" · предварительно":""));
+    return item;
   }
   function block(title, ...items) {
     items.forEach((item, index) => {
@@ -1925,7 +1942,7 @@ function lkOverview(lk, days) {
         index ? "За период" : "Всего"));
     });
     const help = title === "Личный кабинет"
-      ? "Итог по сети включает сотрудников и пользователей без студии. Охват — доля посетителей с ЛК хотя бы в один день визита. Конверсия — доля зарегистрировавшихся в день визита среди пришедших без ЛК."
+      ? lkRegistrationHelp+" Охват — доля посетителей с ЛК хотя бы в один день визита. "+lkConversionHelp(lk,days)
       : "В итоге учтены все клиенты с действующей карточкой, включая тех, у кого нет ЛК. Охват считаем среди всех посетителей. Выполнение — среди тех, кто пришёл без актуальной карточки.";
     return el("section", { class: "card" }, el("h2", {}, title, lkInfo(title, help)),
       el("div", { class: "lk-metrics" }, items));
@@ -1936,7 +1953,8 @@ function lkOverview(lk, days) {
     el("div", { class: "grid2" },
       block("Личный кабинет",
         tile({ label: studio ? "Клиенты с ЛК" : "Пользователи ЛК", value: number(accounts), sub: at }),
-        count("Новые регистрации", "joined", "В день визита · " + date),
+        tile({label:"Новые регистрации",value:number(regs),sub:"Все каналы · "+date,
+          delta:{now:regs,before:partial&&compare.length<days.length?null:lkRegistrations(lk,compare),unit:"pct",better:"up",label}}),
         ratio("Охват ЛК", "account", "visits", "посетителей"),
         ratio("Конверсия в регистрацию", "joined", "eligible", "пришедших без ЛК")),
       block("Карточки рекомендаций",
@@ -2112,14 +2130,14 @@ function lkDetail(title, help, ...content) {
   return el("details", { class: "lk-detail" }, el("summary", {}, title, lkInfo(title, help)), content);
 }
 function lkStudioTable(lk, days) {
-  const labels = ["Студия", "Пришли", "Уже с ЛК", "Без ЛК", "Регистрации", "Конверсия", "Охват"];
-  const tips = ["Студия визита.", "Разные клиенты за период.", "ЛК был до первого визита периода.",
-    "На начало дня первого визита ЛК ещё не было.", "Регистрация в день одного из визитов в эту студию.",
-    "Регистрации среди пришедших без ЛК.", "Доля посетителей, имевших ЛК хотя бы в один день визита."];
+  const labels = ["Студия", "Все регистрации", "Пришли", "Уже с ЛК", "Без ЛК", "Из них зарегистрировались", "Конверсия", "Охват"];
+  const tips = ["Для конверсии — студия визита.", lkRegistrationHelp,"Разные клиенты за период.", "ЛК был до первого визита периода.",
+    "Для старого расчёта — без ЛК на начало дня, для 24 часов — на момент визита.", lkConversionHelp(lk,days),
+    lkConversionHelp(lk,days), "Доля посетителей, имевших ЛК хотя бы в один день визита."];
   const rows = [...lkStudios(), ""].map(s => {
     const r = lkRange(lk.summary.periods, days, s);
     if (!r) return null;
-    return el("tr", { class: s ? "" : "total" }, [s || lkAllLabel(), r.visits, r.visits-r.eligible, r.eligible, r.joined,
+    return el("tr", { class: s ? "" : "total" }, [s || lkAllLabel(), lkRegistrations(lk,days,s)??"—",r.visits, r.eligible==null?"—":r.visits-r.eligible, r.eligible??"—", r.joined??"—",
       fmtPct(pct(r.joined,r.eligible)),fmtPct(pct(r.account,r.visits))].map((v,i) => el("td", { "data-l": labels[i] }, v)));
   }).filter(Boolean);
   if (!rows.length) return null;
@@ -2130,7 +2148,8 @@ function lkStudioTable(lk, days) {
     return copy;
   });
   tbl.querySelectorAll("th").forEach((h,i) => h.append(lkInfo(labels[i],tips[i])));
-  return lkDetail("Показатели по студиям", "За период каждый клиент учитывается один раз в каждой студии и один раз в общем итоге. Сумма строк может быть больше итога.", csv, tbl);
+  return lkDetail("Показатели по студиям", "За период каждый посетитель учитывается один раз в каждой студии и один раз в общем итоге. "+lkRegistrationHelp,
+    el("p",{class:"cap"},"Конверсия · "+lkRule(lk,days)+(lkRange(lk.summary.periods,days)?.provisional?" · предварительно":"")), csv, tbl);
 }
 
 function lkCharts(lk, days, body) {
@@ -2153,6 +2172,7 @@ function lkCharts(lk, days, body) {
     };
     const value = (ds,key,details) => {
       if (!ds.length) return null;
+      if (key==="registrations") return lkRegistrations(lk,ds);
       const r = lkRange(lk.summary.periods,ds);
       if (key === "active") return lkRange(lk.insights,ds)?.active ?? (r ? lkActive(ds) : null);
       if (key === "accounts") {
@@ -2162,10 +2182,14 @@ function lkCharts(lk, days, body) {
       if (!r) return null;
       if (fractions[key]) {
         const [part,base,who] = fractions[key];
-        if (details) return r[base] ? `${r[part]} из ${r[base]} ${who}` : null;
+        if (details) {
+          if (key==="conversion" && r.missingTime) return "Нет времени части визитов";
+          const counts = r[base] ? `${r[part]} из ${r[base]} ${who}` : "";
+          return key==="conversion" ? [counts,lkRule(lk,ds),r.provisional?"предварительно":""].filter(Boolean).join(" · ") : counts;
+        }
         return pct(r[part],r[base]);
       }
-      return r.joined;
+      return null;
     };
     const redraw = () => { draw(); chartSlots.forEach(f=>f()); };
     const check = el("input", { type:"checkbox", checked:compare, onchange: e=>{ compare=e.target.checked; redraw(); } });
@@ -2194,9 +2218,9 @@ function lkCharts(lk, days, body) {
     const names=["Новые регистрации","Всего пользователей"];
     if (steps.length===1) check.parentNode.remove();
     plots.replaceChildren(el("section",{class:"card"},el("div",{class:"lk-tools"},lkChoice(names,+total,i=>{total=!!i;redraw();}),
-      lkInfo("Пользователи","Новые регистрации — в день визита. Всего — все аккаунты на конец каждого дня или недели, включая пользователей без студии и сотрудников при выборе сети.")),
-      graph(names[+total],[[total?"accounts":"joined",names[+total],"--calls"]])),
-      lkPanel("Охват и конверсия","Охват — доля посетителей с кабинетом. Конверсия — доля зарегистрировавшихся в день визита среди пришедших без ЛК.",
+      lkInfo("Пользователи",lkRegistrationHelp+" Всего — все аккаунты на конец каждого дня или недели.")),
+      graph(names[+total],[[total?"accounts":"registrations",names[+total],"--calls"]])),
+      lkPanel("Охват и конверсия","Охват — доля посетителей с кабинетом. "+lkConversionHelp(lk,days),
         graph("Охват и конверсия",[["coverage","Охват ЛК","--calls"],["conversion","Конверсия","--lk-purple"]],true)));
     activity.replaceChildren(el("h2",{},"Активные пользователи",lkInfo("Активность","Уникальные пользователи с действиями в ЛК в каждом интервале. Одного человека нельзя суммировать по дням.")),
       graph("Активность",[["active","Активные","--accent"]]));
@@ -2383,7 +2407,7 @@ function viewLk(root) {
       const grain = ["week", "month"].includes(state.lkGrain) ? state.lkGrain : "day";
       const cd = chartDays();
       const stepsDw = lkSteps(cd, grain === "month" ? "week" : grain);
-      const regAt = s => (state.studio ? lkTotals(s.days).regs : sum(s.days.map(d => ((lk.days || {})[d] || {}).registrations || 0)));
+      const regAt = s => lkRegistrations(lk,s.days);
       // Выбрана студия — её пользователи кабинета (кабинет версии 3), иначе — все
       const acc = s => {
         const row = (lk.accounts_daily || {})[s.days[s.days.length - 1]] || null;
@@ -2549,7 +2573,7 @@ function viewLk(root) {
     `Визиты из YClients ещё догружаются: ${pending.map(([s, ds]) => `${s} — ${ds.length} ${plural(ds.length, "день", "дня", "дней")}`).join(", ")}. ` +
     "За эти дни визиты пока неполные — цифры появятся со следующим обновлением."));
   root.append(el("div", { class: "note-box" },
-    ready ? "В сводке охват и выполнение считаются по разным клиентам. Регистрация учитывается в день визита в выбранную студию. " +
+    ready ? "В сводке охват и выполнение считаются по разным клиентам. "+lkRegistrationHelp+" "+lkConversionHelp(lk,days)+" " +
     "Охват ЛК учитывает тех, у кого кабинет был хотя бы в один из дней визита. Карточки относятся к студии и дате записи. "
     : "В верхних плитках каждый клиент учитывается один раз за период. ",
     "В графиках и таблицах — визиты: клиенты с визитом «клиент пришёл» в YClients по дням, за неделю и месяц дни " +
