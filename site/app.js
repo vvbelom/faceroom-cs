@@ -2147,7 +2147,11 @@ function lkCharts(lk, days, body) {
     const steps = [];
     for (let i=0; i<days.length; i+=weekly?7:1) steps.push(days.slice(i,i+(weekly?7:1)));
     const prior = steps.map((s,i)=>prev.slice(i*(weekly?7:1),i*(weekly?7:1)+s.length));
-    const value = (ds,key) => {
+    const fractions = {
+      coverage: ["account","visits","посетителей"],
+      conversion: ["joined","eligible","пришедших без ЛК"]
+    };
+    const value = (ds,key,details) => {
       if (!ds.length) return null;
       const r = lkRange(lk.summary.periods,ds);
       if (key === "active") return lkRange(lk.insights,ds)?.active ?? (r ? lkActive(ds) : null);
@@ -2156,22 +2160,32 @@ function lkCharts(lk, days, body) {
         return state.studio ? (a?.studios ? a.studios[state.studio]?.accounts ?? 0 : null) : a?.accounts ?? null;
       }
       if (!r) return null;
-      if (key === "coverage") return pct(r.account,r.visits);
-      if (key === "conversion") return pct(r.joined,r.eligible);
+      if (fractions[key]) {
+        const [part,base,who] = fractions[key];
+        if (details) return r[base] ? `${r[part]} из ${r[base]} ${who}` : null;
+        return pct(r[part],r[base]);
+      }
       return r.joined;
     };
     const redraw = () => { draw(); chartSlots.forEach(f=>f()); };
     const check = el("input", { type:"checkbox", checked:compare, onchange: e=>{ compare=e.target.checked; redraw(); } });
-    controls.replaceChildren(el("div",{class:"lk-tools"},el("h2",{},"Динамика ЛК",lkInfo("Динамика ЛК","Сплошная линия — выбранный период. Пунктир — предыдущий. Недельные точки внутри месяца объединяют по семь дней с его начала.")),
+    const heading = "Динамика ЛК" + (days.length===1 ? "" : weekly ? " по неделям" : " по дням");
+    controls.replaceChildren(el("div",{class:"lk-tools"},el("h2",{},heading,lkInfo("Динамика ЛК","Сверху — итог за весь период. Каждая точка графика — отдельный день или неделя. Пунктир показывает предыдущий период. Недельные точки внутри месяца объединяют по семь дней с его начала.")),
       el("label",{},check," Сравнить с ",periodCaption(prev)),canGroup?lkChoice(["По дням","По неделям"],+weekly,i=>{weekly=!!i;redraw();}):null));
     function graph(title,fields,percent=false) {
       const series = fields.flatMap(([key,name,color]) => {
-        const s = { name,color,values:steps.map(ds=>value(ds,key)) };
-        return !compare ? [s] : [s,{name:name+" · ранее",color,dash:true,values:prior.map((ds,i)=>ds.length===steps[i].length?value(ds,key):null)}];
+        const line = (ranges, earlier) => {
+          const points = details => ranges.map((ds,i)=>ds.length===steps[i].length ? value(ds,key,details) : null);
+          return {name:earlier?name+" · ранее":name,color,dash:earlier,
+            values:points(false),detail:percent?points(true):null};
+        };
+        return compare ? [line(steps,false),line(prior,true)] : [line(steps,false)];
       });
       if (steps.length===1) return el("div",{class:"lk-day"},fields.map(([key,name])=>{
         const fmt = n => percent ? fmtPct(n) : n ?? "—";
-        return el("div",{},name,el("b",{},fmt(value(days,key))),el("small",{},periodCaption(prev)," · ",fmt(value(prev,key))));
+        return el("div",{},name,el("b",{},fmt(value(days,key))),
+          percent?el("small",{},value(days,key,true)):null,
+          el("small",{},periodCaption(prev)," · ",fmt(value(prev,key))));
       }));
       return chart({kind:"line",aria:title,integer:!percent,height:164,labels:steps.map(ds=>short(ds[0])),
         tipTitle:i=>periodCaption(steps[i])+(compare&&prior[i].length?" / "+periodCaption(prior[i]):""),

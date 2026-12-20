@@ -247,6 +247,9 @@ img.logo { height: 28px; width: auto; display: block; filter: var(--logo-filter)
 .tip .r b { font-variant-numeric: tabular-nums; color: var(--ink); }
 .tip .r span { color: var(--muted); }
 .tip .r .d { margin-left: -3px; }
+.lk-dashboard .tip { max-width:100%; white-space:normal; width:max-content; }
+.lk-dashboard .tip .r { flex-wrap:wrap; row-gap:0; }
+.lk-dashboard .tip .r .d { margin-left:0; }
 .as-table {
   border: 0; background: none; color: var(--accent-ink); font-size: 12px; cursor: pointer; padding: 6px 0 0; font-weight: 600;
 }
