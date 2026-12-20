@@ -2053,7 +2053,7 @@ function lkFold(id, title, sub, build) {
     state.lkOpen = { ...(state.lkOpen || {}), [id]: box.open };
     if (box.open && !body.childElementCount) withCharts(() => build(body));
   } }, el("summary", {}, el("span", {}, el("b", {}, title,
-    id==="regs"?lkInfo(title,"Графики и активность — за выбранный период. Состав пользователей — на последнюю дату отчёта."):null),
+    lkInfo(title,id==="regs"?"Графики и активность — за выбранный период. Состав пользователей — на последнюю дату отчёта.":"Графики и таблицы учитывают выбранный период. Распределение по студиям показывает все заполненные карточки за всё время.")),
     sub ? el("span", { class: "fold-sub" }, sub) : null)), body);
   if ((state.lkOpen || {})[id]) { box.open = true; build(body); }
   return box;
@@ -2265,45 +2265,82 @@ function lkUsage(body, lk, ds, graph) {
       lkInfo("Интерес к рекомендациям","Среди пользователей с карточкой на конец периода — те, кто открывал экран отдельной рекомендации за выбранные даты. Номер карточки и прочтение не фиксируются."))));
 }
 
-function lkContacts(days, people, mode) {
+function lkButton(label,action,cls="lk-link") {
+  return el("button",{type:"button",class:cls,onclick:action},label);
+}
+function lkPager(n,page,change) {
+  const pages=Math.ceil(n/10);
+  const back=lkButton("‹ Назад",()=>change(page-1),"lk-soft");
+  const next=lkButton("Далее ›",()=>change(page+1),"lk-soft");
+  back.disabled=page===0;
+  next.disabled=page+1>=pages;
+  return el("div",{class:"lk-pager"},el("span",{},n?(page*10+1)+"–"+Math.min(n,page*10+10)+" из "+n:"Нет совпадений"),
+    pages>1?el("div",{class:"lk-actions"},back,(page+1)+" / "+pages,next):null);
+}
+function lkCopyPhone(phone) {
+  if(!phone)return "—";
+  const copy=lkButton(phone+" ⧉",async()=>{
+    try {
+      await navigator.clipboard.writeText(phone);
+      copy.textContent=phone+" ✓";
+    } catch {
+      const range=document.createRange(),selection=window.getSelection();
+      range.setStart(copy.firstChild,0); range.setEnd(copy.firstChild,phone.length);
+      selection.removeAllRanges();selection.addRange(range);
+    }
+  },"lk-link lk-phone");
+  copy.title="Скопировать номер";
+  return copy;
+}
+function lkContacts(days,people,mode,expert=null) {
   const unlinked=mode==="unlinked";
-  const title=unlinked?"Без привязки к студии":"Без актуальной карточки";
+  const title=expert?expert.name+" · "+expert.studio:unlinked?"Без привязки к студии":"Без актуальной карточки";
   const dialog=el("dialog",{class:"lk-clients","aria-label":title});
   const options=unlinked?{period:"Регистрация за период",all:"За всё время"}:
     {all:"Все без актуальной карточки",never:"Карточки не было",expired:"Карточка устарела"};
-  const filter=el("select",{"aria-label":unlinked?"Дата регистрации":"Состояние карточки"},
+  const filter=expert?null:el("select",{"aria-label":unlinked?"Дата регистрации":"Состояние карточки"},
     Object.entries(options).map(([key,text])=>el("option",{value:key},text)));
   const query=el("input",{type:"search",placeholder:"Имя или телефон","aria-label":"Имя или телефон"});
-  const out=el("div",{class:"lk-results"});
+  const out=el("div",{class:"lk-results"}),foot=el("div");
   const stamp=d=>d?d.slice(0,10).split("-").reverse().join("."):"—";
-  const base=people.filter(p=>unlinked?p.studio==="none":!p.hasCard);
-  const head=unlinked?["Клиент","Регистрация"]:["Клиент","Регистрация","Студия ЛК","Карточка"];
+  const base=expert?people:people.filter(p=>unlinked?p.studio==="none":!p.hasCard);
+  const head=["Клиент","Телефон",...(expert?["Даты визитов"]:unlinked?["Регистрация"]:["Регистрация","Студия ЛК","Карточка"])];
+  let page=0,desc=true;
+  const sort=lkButton("Сначала новые ↓",()=>{
+    desc=!desc;sort.textContent=desc?"Сначала новые ↓":"Сначала старые ↑";reset();
+  },"lk-soft");
+  const note=el("p",{class:"cap"});
+  function reset(){page=0;draw()}
   function draw(){
-    const term=query.value.toLowerCase().trim(),digits=term.replace(/\D/g,"");
-    const rows=[];
-    for(const p of base){
-      if(filter.value==="period"&&!days.includes(p.registered))continue;
-      if(filter.value==="never"&&p.last_card || filter.value==="expired"&&!p.last_card)continue;
-      const phone=String(p.phone||""), name=String(p.name||"");
-      if(term&&!name.toLowerCase().includes(term)&&!(digits&&phone.replace(/\D/g,"").includes(digits)))continue;
-      const copy=el("button",{class:"as-table",type:"button",title:"Скопировать номер",onclick:async()=>{
-        try{await navigator.clipboard.writeText(phone);copy.textContent=phone+" ✓";}catch{window.getSelection().selectAllChildren(copy);}
-      }},phone);
-      const contact=el("div",{},name||"Без имени",el("br"),phone?copy:"—");
-      const values=[contact,stamp(p.registered)];
-      if(!unlinked)values.push(({none:"Без привязки",other:"Другие студии"}[p.studio]||p.studio),
+    const term=query.value.trim().toLowerCase(),digits=term.replace(/\D/g,"");
+    const rows=base.filter(p=>{
+      if(filter?.value==="period"&&!days.includes(p.registered))return false;
+      if(filter?.value==="never"&&p.last_card || filter?.value==="expired"&&!p.last_card)return false;
+      return !term||String(p.name||"").toLowerCase().includes(term)||!!(digits&&String(p.phone||"").replace(/\D/g,"").includes(digits));
+    });
+    const date=p=>expert?p.dates[0]:p.registered||"";
+    rows.sort((a,b)=>(desc?-1:1)*date(a).localeCompare(date(b)));
+    const dates=expert?" · визиты "+periodCaption(days):filter.value==="period"?" · "+periodCaption(days):"";
+    note.textContent=(expert?.legacy?"История пропусков · проверьте актуальность карточки · ":expert?"К дозаполнению · ":"")+"Клиентов "+rows.length+dates;
+    const lines=rows.slice(page*10,page*10+10).map(p=>{
+      const values=[p.name||"Без имени",lkCopyPhone(String(p.phone||"")),expert?p.dates.map(short).join(" · "):stamp(p.registered)];
+      if(!expert&&!unlinked)values.push(({none:"Без привязки",other:"Другие студии"}[p.studio]||p.studio),
         p.last_card?"Устарела · от "+stamp(p.last_card):"Не было");
-      rows.push(el("tr",{},values.map((v,i)=>el("td",{"data-l":head[i]},v))));
-    }
-    const dates=filter.value==="period"?" · "+periodCaption(days):"";
-    out.replaceChildren(el("p",{class:"cap"},"Найдено "+rows.length+dates),rows.length?table(head,rows):el("p",{},"Нет совпадений"));
+      return el("tr",{},values.map((v,i)=>el("td",{"data-l":head[i]},v)));
+    });
+    out.replaceChildren(table(head,lines));
+    out.scrollTop=0;
+    foot.replaceChildren(lkPager(rows.length,page,p=>{page=p;draw()}));
   }
-  for(const node of [query,filter])node.addEventListener("input",draw);
-  const help=unlinked?"В ЛК нет связи с карточкой клиента в YClients. Это не означает, что у клиента нет визитов или записи. Период относится к дате регистрации.":
+  query.oninput=reset;
+  if(filter)filter.onchange=reset;
+  const help=expert?.legacy?"В старой выгрузке объединены записи с одинаковым телефоном. Карточку могли заполнить позже.":
+    expert?"Одна строка на клиента, все даты пропусков у этого эксперта за период. Клиенты, которым уже оформили карточку, исключены.":
+    unlinked?"В ЛК нет связи с карточкой клиента в YClients. Это не означает, что у клиента нет визитов или записи. Период относится к дате регистрации.":
     "Все клиенты ЛК без действующей карточки на дату отчёта, включая просроченные. Сотрудники в списки контактов не входят.";
   dialog.append(el("button",{class:"lk-close",type:"button","aria-label":"Закрыть",onclick:()=>dialog.close()},"×"),
-    el("h2",{},title,lkInfo(title,help)),el("div",{class:"lk-search"},query,filter),out,
-    el("p",{class:"cap"},"Перед звонком проверьте запись в YClients и согласие на связь."));
+    el("h2",{},title,lkInfo(title,help)),note,el("div",{class:"lk-search"},query,filter,sort),out,foot,
+    el("p",{class:"cap"},expert?"Заполнить рекомендации можно в боте экспертов.":"Перед звонком проверьте запись в YClients и согласие на связь."));
   dialog.onclose=()=>dialog.remove();
   document.body.append(dialog);draw();dialog.showModal();
 }
@@ -2431,6 +2468,193 @@ function lkDashboard(body,lk,days){
   lkComposition(body,lk,days);
 }
 
+function lkCardCharts(body,lk,days) {
+  const studio=state.studio,prev=prevDays(days).slice(0,days.length);
+  const controls=el("div",{class:"lk-tools"}),plots=el("div",{class:"grid2"});
+  const history=lk.summary.periods;
+  const hasActive=history[lk.to+":"+lk.to]?.all?.activeCards!=null;
+  const totals=lk.totals?.cards;
+  const modes=[["cards","Заполнено"],["activeCards","Актуальные"]];
+  if(!studio&&totals)modes.push(["studios","По студиям"]);
+  const canGroup=days.length>7&&days.every((_,i)=>i%7||lkRange(history,days.slice(i,i+7)));
+  let mode=0,weekly=false,compare=false,slots=[];
+  function draw(){
+    charts=charts.filter(f=>!slots.includes(f));
+    const start=charts.length;
+    const stride=weekly?7:1, steps=[], prior=[];
+    for(let i=0;i<days.length;i+=stride){
+      const step=days.slice(i,i+stride), earlier=prev.slice(i,i+step.length);
+      steps.push(step);prior.push(earlier.length===step.length?earlier:[]);
+    }
+    const redraw=()=>{draw();slots.forEach(f=>f())};
+    const check=el("input",{type:"checkbox",checked:compare,onchange:e=>{compare=e.target.checked;redraw()}});
+    controls.replaceChildren(el("h2",{},"Динамика карточек",lkInfo("Динамика карточек","Каждая точка — день или семь дней с начала выбранного месяца. Пунктир показывает предыдущий период. Актуальные карточки считаются на конец каждого интервала.")),
+      el("label",{},check," Сравнить с ",periodCaption(prev)));
+    if(canGroup)controls.append(lkChoice(["По дням","По неделям"],+weekly,i=>{weekly=!!i;redraw()}));
+    const point=(ds,key)=>{
+      if(!ds.length)return {};
+      const end=ds.at(-1),r=lkRange(history,key==="activeCards"?[end]:ds,studio);
+      if(!r)return {};
+      if(key==="activeCards"){
+        if(history[end+":"+end]?.all?.activeCards!=null)return {value:r.activeCards??0};
+        return {value:end===lk.to?lk.summary.current[studio||"all"]??0:null};
+      }
+      if(key==="cards")return {value:r.cards??0};
+      const [n,d]=key==="coverage"?[r.card,r.visits]:[r.filled,r.expected];
+      return {value:pct(n,d),detail:d?n+" из "+d:null};
+    };
+    function graph(fields,ratio=false){
+      const fmt=ratio?fmtPct:n=>n==null?"—":n.toLocaleString("ru-RU");
+      const series=fields.flatMap(([key,name,color])=>{
+        function line(ranges,dash){
+          const pts=ranges.map(ds=>point(ds,key));
+          return {name:name+(dash?" · ранее":""),color,dash,fill:!ratio&&!dash,
+            values:pts.map(p=>p.value??null),detail:pts.map(p=>p.detail)};
+        }
+        return compare?[line(steps,false),line(prior,true)]:[line(steps,false)];
+      });
+      if(steps.length===1)return el("div",{class:"lk-day"},series.map(l=>el("div",{},l.name,
+        el("b",{},fmt(l.values[0])),el("small",{},l.detail[0]||periodCaption(l.dash?prev:days)))));
+      return chart({kind:"line",height:178,aria:fields.map(f=>f[1]).join(", "),labels:steps.map(ds=>short(ds[0])),
+        tipTitle:i=>periodCaption(steps[i])+(compare&&prior[i].length?" / "+periodCaption(prior[i]):""),
+        yMax:ratio?100:undefined,integer:!ratio,fmt,series});
+    }
+    const left=el("section",{class:"card"},
+      el("div",{class:"lk-tools"},lkChoice(modes.map(m=>m[1]),mode,i=>{mode=i;redraw()}),
+        lkInfo("Карточки","Заполнено — все карточки к визитам периода. Актуальные — уникальные клиенты с действующей карточкой на конец дня, в том числе без ЛК. По студиям — доля в количестве заполненных карточек за всё время.")));
+    const key=modes[mode][0];
+    if(key==="studios"){
+      const colors=["#8c69d8","#3885da","#42a5b8","#61b5a6","#a18bbd","#83ade8","#677ac1","#bd80b3","#4c9f96","#cf9e70","#8a9db7"];
+      const ranked=Object.entries(totals).filter(([,n])=>n>0).sort((a,b)=>b[1]-a[1]);
+      const rows=ranked.map(([s,n],i)=>[s==="other"?"Другие студии":s,n,colors[i%colors.length],lkStudios().includes(s)?()=>setStudio(s):null]);
+      const count=sum(rows.map(r=>r[1]));
+      left.append(el("div",{class:"lk-tools"},el("span",{class:"cap"},"За всё время · на "+short(lk.to)),
+        dlButton("карточки-за-всё-время.csv",()=>table(["Студия","Заполнено","Доля"],rows.map(([s,n])=>el("tr",{},[s,n,fmtPct(pct(n,count))].map(v=>el("td",{},v))))))),
+        lkDonut(count,count.toLocaleString("ru-RU"),"карточек",rows));
+    }else if(key==="activeCards"&&!hasActive){
+      left.append(el("div",{class:"lk-day"},el("div",{},"На "+short(lk.to),el("b",{},String(lk.summary.current[studio||"all"]??0)))),
+        el("p",{class:"cap"},"В этой выгрузке пока нет истории актуальных карточек по дням."));
+    }else{
+      left.append(el("p",{class:"cap"},key==="cards"?"Количество карточек по дате визита":"Клиенты с действующей карточкой на конец дня"),
+        graph([[key,key==="cards"?"Заполнено":"С актуальной карточкой","--lk-purple"]]));
+    }
+    plots.replaceChildren(left,lkPanel("Охват и выполнение","Охват — среди всех посетителей. Выполнение — среди пришедших без действующей карточки. Каждый человек учитывается один раз за интервал.",
+      graph([["coverage","Охват","--calls"],["rate","Выполнение","--lk-purple"]],true)));
+    slots=charts.slice(start);
+  }
+  body.append(controls,plots);
+  draw();
+}
+// Одинаковые номера в пределах выгрузки обозначают одного клиента. Пропуски
+// прошлых визитов остаются в статистике, контакты берём только из открытых задач.
+function lkCardExperts(lk,days) {
+  const groups=new Map();
+  for(const d of days){
+    for(const [studio,row] of Object.entries(lk.days?.[d]?.studios||{})){
+      if(state.studio&&studio!==state.studio)continue;
+      for(const [id,x] of Object.entries(row.experts||{})){
+        if(x.kind==="body")continue;
+        const key=studio+"|"+id;
+        if(!groups.has(key))groups.set(key,{name:x.name||"Без имени",studio,people:new Map(),tasks:new Map()});
+        const r=groups.get(key);
+        if(!Array.isArray(x.clients))return null;
+        for(const [number,status,index] of x.clients){
+          r.people.set(number,Math.max(r.people.get(number)||0,status));
+          if(index==null||status!==1)continue;
+          const [name,phone]=x.missing[index];
+          if(!r.tasks.has(number))r.tasks.set(number,{name,phone,dates:[]});
+          r.tasks.get(number).dates.push(d);
+        }
+      }
+    }
+  }
+  return [...groups.values()].map(({name,studio,people,tasks})=>{
+    const statuses=[...people.values()];
+    const need=statuses.filter(v=>v>0).length,filled=statuses.filter(v=>v===2).length;
+    const contacts=[...tasks.entries()].filter(([id])=>people.get(id)!==2).map(([,p])=>({...p,dates:[...new Set(p.dates)].sort().reverse()}));
+    return {name,studio,total:people.size,need,filled,miss:need-filled,rate:pct(filled,need),work:contacts.length,contacts};
+  });
+}
+function lkCardBreakdown(lk,days,expert,t) {
+  const toRow=s=>{
+    const r=lkRange(lk.summary.periods,days,s);
+    if(!r)return null;
+    return {name:s||lkAllLabel(),total:r.visits,cards:r.cards||0,coverage:pct(r.card,r.visits),
+      need:r.expected,filled:r.filled,rate:pct(r.filled,r.expected)};
+  };
+  let rows=expert?lkCardExperts(lk,days):lkStudios().map(toRow).filter(r=>r&&(r.total||r.cards));
+  const legacy=rows===null;
+  if(legacy)rows=[...t.experts.values()].map(e=>{
+    const history=new Map();
+    for(const {day,who,phone} of e.missing){
+      const id=String(phone||"").replace(/\D/g,"")||Symbol();
+      if(!history.has(id))history.set(id,{name:who,phone,dates:[]});
+      const dates=history.get(id).dates;
+      if(!dates.includes(day))dates.push(day);
+    }
+    const contacts=[...history.values()].map(p=>({...p,dates:p.dates.sort().reverse()}));
+    return {name:e.name,studio:e.studio,total:e.visits,need:e.expected,legacy,contacts,
+      filled:e.filled,miss:e.expected-e.filled,rate:pct(e.filled,e.expected)};
+  });
+  const cols=expert?[["name","Эксперт"],...(!state.studio?[["studio","Студия"]]:[]),["total",legacy?"Визиты":"Клиенты"],
+    ["need","Нужно было"],["filled","Заполнили"],["miss","Не заполнили"],["rate","Выполнение"],...(!legacy?[["work","К работе"]]:[])]:
+    [["name","Студия"],["total","Посетители"],["cards","Карточки"],["coverage","Охват"],["need","Нужно было"],["filled","Заполнили"],["rate","Выполнение"]];
+  let key=expert?(legacy?"miss":"work"):"rate",dir=-1,page=0;
+  const search=el("input",{type:"search",placeholder:"Найти эксперта","aria-label":"Найти эксперта"});
+  const only=el("input",{type:"checkbox"}),box=el("div",{class:"rec-rows"});
+  const caption=expert?"Показатели по экспертам":"Показатели по студиям";
+  const tip=expert?(legacy?"В этой выгрузке показатели экспертов доступны только по визитам.":
+    "Каждый клиент учитывается один раз у каждого эксперта. Если карточку заполнил третий эксперт, у первых двух остаётся пропуск, а из рабочих списков клиент исчезает. Эксперты по телу исключены."):
+    "Каждый посетитель считается один раз в студии и один раз в итогах сети. Карточек может быть несколько. В студии учтены все направления.";
+  const selected=()=>rows.filter(r=>(!only.checked||r.work)&&r.name.toLowerCase().includes(search.value.trim().toLowerCase()))
+    .sort((a,b)=>a[key]==null?+(b[key]!=null):b[key]==null?-1:dir*(typeof a[key]==="string"?a[key].localeCompare(b[key],"ru"):a[key]-b[key])||a.name.localeCompare(b.name,"ru"));
+  const value=(r,k)=>k==="coverage"||k==="rate"?fmtPct(r[k]):r[k];
+  function withTotal(data){
+    const total=!expert&&toRow("");
+    return total?[...data,{...total,overall:true}]:data;
+  }
+  const csv=dlButton(expert?"карточки-по-экспертам.csv":"карточки-по-студиям.csv",()=>
+    table(cols.map(c=>c[1]),withTotal(selected()).map(r=>el("tr",{},cols.map(([k])=>el("td",{},value(r,k)))))));
+  const controls=el("div",{class:"lk-search rec-controls"},expert?[search,legacy?null:el("label",{},only," Только с задачами")]:
+    el("span",{class:"cap"},"Нажмите на студию для перехода к экспертам"),csv);
+  const note=legacy?"Пока показатели считаются по визитам. Нажмите на эксперта, чтобы увидеть историю пропусков. Карточку могли заполнить позже.":
+    "«Не заполнили» — клиенты за период. «К работе» — кому по-прежнему нужна карточка на "+short(lk.to)+". Нажмите на эксперта для просмотра контактов.";
+  const detail=lkDetail(caption,tip,controls,expert?el("p",{class:"cap"},note):null,box);
+  detail.classList.add("rec-detail");
+  detail.open=!!(expert&&state.studio);
+  detail.querySelector("summary").append(el("small",{}," · "+rows.length+" · "+periodCaption(days)));
+  function draw(){
+    const data=selected();
+    const headers=cols.map(([k,title])=>lkButton(title+(key===k?(dir===1?" ↑":" ↓"):""),()=>{
+      dir=key===k?-dir:typeof rows[0]?.[k]==="string"?1:-1;key=k;page=0;draw();
+    },"rec-sort"));
+    const lines=withTotal(expert?data.slice(page*10,page*10+10):data).map(r=>{
+      const open=r.overall?null:()=>expert?lkContacts(days,r.contacts,"expert",r):setStudio(r.name);
+      return el("tr",{class:r.overall?"total":open?"click":"",onclick:open},cols.map(([k,label])=>{
+        let val=value(r,k);
+        if(k==="rate"&&r.rate!=null)val=[el("span",{class:"rec-meter"},el("i",{style:"width:"+r.rate+"%"})),val];
+        if(k==="work")val=el("b",{class:"rec-live"},val+" ›");
+        if(k==="name"&&open)val=lkButton(val,e=>{e.stopPropagation();open()});
+        return el("td",{"data-l":label},val);
+      }));
+    });
+    box.replaceChildren(table(headers,lines));
+    if(expert)box.append(lkPager(data.length,page,p=>{
+      page=p;draw();
+      if(controls.getBoundingClientRect().top<0)controls.scrollIntoView({block:"start"});
+    }));
+    else if(!rows.length)box.append(el("p",{class:"cap"},"Нет данных за период"));
+  }
+  search.oninput=only.onchange=()=>{page=0;draw()};
+  draw();
+  return detail;
+}
+function lkRecommendations(body,lk,days,t){
+  body.classList.add("lk-dashboard","rec-dashboard");
+  lkCardCharts(body,lk,days);
+  if(!state.studio)body.append(lkCardBreakdown(lk,days,false,t));
+  body.append(lkCardBreakdown(lk,days,true,t));
+}
 function viewLk(root) {
   const lk = lkData();
   if (!lk) {
@@ -2510,7 +2734,8 @@ function viewLk(root) {
   }));
 
   // ── Карточки рекомендаций
-  root.append(lkFold("cards", "Карточки рекомендаций", "заполнение по дням и неделям, по студиям и экспертам", body => {
+  root.append(lkFold("cards", "Карточки рекомендаций", "динамика, студии и эксперты", body => {
+    if (ready) return lkRecommendations(body,lk,days,t);
     const draw = () => {
       body.textContent = "";
       const grain = state.lkGrain === "week" ? "week" : "day";
@@ -2607,6 +2832,7 @@ function viewLk(root) {
     ready ? "В сводке охват и выполнение считаются по разным клиентам. "+lkRegistrationHelp+" "+lkConversionHelp(lk,days)+" " +
     "Охват ЛК учитывает тех, у кого кабинет был хотя бы в один из дней визита. Карточки относятся к студии и дате записи. "
     : "В верхних плитках каждый клиент учитывается один раз за период. ",
+    ready ? "В охвате и выполнении каждый посетитель учитывается один раз за выбранный интервал. В таблице экспертов исключены специалисты по телу. Один клиент может встречаться у нескольких экспертов." :
     "В детализации карточек рекомендаций учитываются визиты со статусом «клиент пришёл» в YClients. За неделю и месяц дни " +
     "складываются (клиент, который пришёл дважды, — два визита). «Уже с карточкой» — у клиента была карточка рекомендаций " +
     `с прошлого визита не старше ${lk.with_card_days || 120} дней: новую ему не заполняют. «Заполнение» — у кого карточки не было и к этому визиту её ` +
