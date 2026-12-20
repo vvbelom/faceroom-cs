@@ -2052,7 +2052,9 @@ function lkFold(id, title, sub, build) {
   const box = el("details", { class: "fold", ontoggle: () => {
     state.lkOpen = { ...(state.lkOpen || {}), [id]: box.open };
     if (box.open && !body.childElementCount) withCharts(() => build(body));
-  } }, el("summary", {}, el("span", {}, el("b", {}, title), id==="regs"?lkInfo(title,"Графики и активность — за выбранный период. Состав пользователей — на последнюю дату отчёта."):null, sub ? el("span", { class: "fold-sub" }, sub) : null)), body);
+  } }, el("summary", {}, el("span", {}, el("b", {}, title,
+    id==="regs"?lkInfo(title,"Графики и активность — за выбранный период. Состав пользователей — на последнюю дату отчёта."):null),
+    sub ? el("span", { class: "fold-sub" }, sub) : null)), body);
   if ((state.lkOpen || {})[id]) { box.open = true; build(body); }
   return box;
 }
@@ -2124,7 +2126,7 @@ function lkChoice(names, picked, select) {
   }, name)));
 }
 function lkPanel(title, help, ...content) {
-  return el("section", { class: "card" }, el("h2", {}, title, lkInfo(title, help)), content);
+  return el("section", { class: "card" }, el("h2", {}, title, lkInfo(title, help)), ...content);
 }
 function lkDetail(title, help, ...content) {
   return el("details", { class: "lk-detail" }, el("summary", {}, title, lkInfo(title, help)), content);
@@ -2330,6 +2332,56 @@ function lkDonut(total, center, caption, items) {
   return el("div",{class:"lk-donut"},ring,keys);
 }
 
+function lkUsersTable(users,tot) {
+  const stat = key => {
+    const keys = Array.isArray(key) ? key : [key];
+    return keys.reduce((a, k) => ({ accounts: a.accounts + ((users[k] || {}).accounts || 0), with_card: a.with_card + ((users[k] || {}).with_card || 0) }), { accounts: 0, with_card: 0 });
+  };
+  const max = Math.max(1, ...[...lkStudios(), ...LK_USER_SCOPES.map(([k]) => k)].map(k => stat(k).accounts));
+  const cells = key => {
+    const u = stat(key);
+    return u.accounts ? [lkBarCell(u.accounts, Array.isArray(key) ? null : max, "Пользователи"), el("td", { "data-l": "С карточкой" }, frac(u.with_card, u.accounts))] : null;
+  };
+  const rows = state.studio ? [cells(state.studio)].filter(Boolean).map(c => el("tr", {}, el("td", {}, state.studio), c))
+    : lkAllTimeRows(cells);
+  if (!state.studio) rows.push(el("tr", { class: "total" }, el("td", {}, "Всего"),
+    el("td", { "data-l": "Пользователи" }, String(tot.accounts || 0)), el("td", { "data-l": "С карточкой" }, frac(tot.with_card || 0, tot.accounts || 0))));
+  return rows.length ? table(["Студия", "Пользователи кабинета", "С карточкой рекомендаций"], rows) : null;
+}
+
+function lkCardDisplay(lk,days,studio,on,donut) {
+  const dates = days.length===1 ? chartDays() : days;
+  const snapshot = el("div",{},donut,el("p",{class:"cap"},"На "+short(on)+" · срок действия карточки — "+(lk.with_card_days||120)+" дней."));
+  const trend = el("div",{hidden:true});
+  let redraw;
+  const choice = lkChoice(["Состав","Динамика"],0,index=>{
+    const showTrend = index===1;
+    snapshot.hidden=showTrend;
+    trend.hidden=!showTrend;
+    [...choice.children].forEach((b,i)=>b.setAttribute("aria-pressed",String(i===index)));
+    if (!showTrend) return;
+    if (!trend.childElementCount) {
+      const points=dates.map(d=>{
+        const row=lk.accounts_daily?.[d];
+        return studio ? row?.studios?.[studio] : row;
+      });
+      trend.append(el("p",{class:"cap"},"По дням · "+periodCaption(dates)+" · на конец дня"));
+      if (!points.some(p=>p?.accounts && p.with_card!=null)) {
+        trend.append(el("p",{class:"cap"},"Нет данных за эти даты."));
+        return;
+      }
+      trend.append(chart({kind:"line",aria:"Доля пользователей ЛК с актуальной карточкой",height:164,
+        labels:dates.map(short),tipTitle:i=>longDay(dates[i]),yMax:100,fmt:fmtPct,
+        series:[{name:"С карточкой",color:"--lk-purple",
+          values:points.map(p=>p?.with_card!=null?pct(p.with_card,p.accounts):null),
+          detail:points.map(p=>p?.accounts && p.with_card!=null?p.with_card+" из "+p.accounts:null)}]}));
+      redraw=charts.at(-1);
+    }
+    redraw?.();
+  });
+  return el("div",{class:"lk-card-display"},choice,snapshot,trend);
+}
+
 function lkComposition(body,lk,days) {
   const studio=state.studio,tot=lk.totals||{},users=tot.studios||{};
   const scope=studio?users[studio]||{}:tot;
@@ -2341,9 +2393,8 @@ function lkComposition(body,lk,days) {
   const button=(label,k)=>people?el("button",{type:"button",class:"lk-list",onclick:open(k)},label+" →"):null;
   const items=[["С карточкой",withCard,"var(--lk-purple)"],
     ["Без актуальной карточки",n-withCard,"#94a8be",open("missing")]];
-  const cards=lkPanel("Актуальная карточка рекомендаций","В центре — доля пользователей ЛК с действующей карточкой. В итогах сети учтены сотрудники, в списках контактов их нет.",
-    lkDonut(n,fmtPct(pct(withCard,n)),"с карточкой",items),
-    el("p",{class:"cap"},"Срок действия — "+(lk.with_card_days||120)+" дней. Доли от всех пользователей ЛК."),
+  const cards=lkPanel("Актуальная карточка рекомендаций","Состав — на последнюю дату отчёта. Динамика — доля пользователей ЛК с актуальной карточкой на конец каждого дня. При выборе одного дня показываем 14 дней до него включительно. Сотрудники входят в итог сети, но исключены из контактов.",
+    lkCardDisplay(lk,days,studio,on,lkDonut(n,fmtPct(pct(withCard,n)),"с карточкой",items)),
     button("Клиенты без актуальной карточки","missing"));
   const grid=el("div",{class:"grid2"});
   if(!studio){
@@ -2365,7 +2416,9 @@ function lkComposition(body,lk,days) {
       button("Без привязки к студии","unlinked")));
   }
   grid.append(cards);
-  body.append(el("h2",{class:"lk-heading"},"Состав пользователей · на "+short(tot.on||lk.to)),grid);
+  const download=lkUserStudios()&&n?dlButton("пользователи-кабинета-по-студиям.csv",()=>lkUsersTable(users,tot)):null;
+  if(download)download.textContent=studio?"↓ Пользователи и карточки · CSV":"↓ По студиям · CSV";
+  body.append(el("div",{class:"lk-tools"},el("h2",{class:"lk-heading"},"Состав пользователей · на "+short(on)),download),grid);
 }
 function lkDashboard(body,lk,days){
   body.classList.add("lk-dashboard");
@@ -2393,15 +2446,9 @@ function viewLk(root) {
   const cap = `${state.studio || lkAllLabel()} · ${periodCaption(days)}`;
 
   // ── Личный кабинет
-  root.append(lkFold("regs", "Личный кабинет", "регистрации, активность и показатели по студиям", container => {
-    let body = container;
-    if (ready) {
-      lkDashboard(container,lk,days);
-      body = el("div");
-      const archive = lkDetail("Дополнительные графики и выгрузки", "Прежняя методика. Регистрации относятся к первой карточке YClients. В таблице считаются визиты, включая регистрации после дня визита.", body);
-      container.append(archive);
-      archive.ontoggle = () => { if (archive.open && !body.childElementCount) withCharts(draw); };
-    }
+  root.append(lkFold("regs", "Личный кабинет", "регистрации, активность и показатели по студиям", body => {
+    if (ready) return lkDashboard(body,lk,days);
+    // Совместимость с выгрузками без summary.
     const draw = () => {
       body.textContent = "";
       const grain = ["week", "month"].includes(state.lkGrain) ? state.lkGrain : "day";
@@ -2448,25 +2495,9 @@ function viewLk(root) {
           table(["Студия", "Визиты", "Уже в кабинете", "Зарегистрировались", "Регистрации", "Всего в кабинете"], [el("tr", {}, el("td", {}, state.studio), lkRegCells(t))])));
       }
 
-      // Пользователи кабинета по студиям — за всё время. Это все зарегистрированные («Пользователи кабинета» в плитке),
-      // а «Зарегистрировались» в таблице выше — только из пришедших в студию за период (заказчица, 15.12: «сверху
-      // показано что в кабинете зареганы 220 чел, снизу… 108 почему не сходится?»)
       if (users) {
-        const stat = key => {
-          const keys = Array.isArray(key) ? key : [key];
-          return keys.reduce((a, k) => ({ accounts: a.accounts + ((users[k] || {}).accounts || 0), with_card: a.with_card + ((users[k] || {}).with_card || 0) }), { accounts: 0, with_card: 0 });
-        };
-        const max = Math.max(1, ...[...lkStudios(), ...LK_USER_SCOPES.map(([k]) => k)].map(k => stat(k).accounts));
-        const cells = key => {
-          const u = stat(key);
-          return u.accounts ? [lkBarCell(u.accounts, Array.isArray(key) ? null : max, "Пользователи"), el("td", { "data-l": "С карточкой" }, frac(u.with_card, u.accounts))] : null;
-        };
-        const rows = state.studio ? [cells(state.studio)].filter(Boolean).map(c => el("tr", {}, el("td", {}, state.studio), c))
-          : lkAllTimeRows(cells);
-        if (!state.studio) rows.push(el("tr", { class: "total" }, el("td", {}, "Всего"),
-          el("td", { "data-l": "Пользователи" }, String(tot.accounts || 0)), el("td", { "data-l": "С карточкой" }, frac(tot.with_card || 0, tot.accounts || 0))));
-        if (rows.length) {
-          const tbl = table(["Студия", "Пользователи кабинета", "С карточкой рекомендаций"], rows);
+        const tbl = lkUsersTable(users,tot);
+        if (tbl) {
           body.append(el("div", { class: "card" },
             el("div", { class: "card-head" }, el("h2", {}, "Пользователи кабинета — за всё время"), dlButton("пользователи-кабинета-по-студиям.csv", () => tbl)),
             el("p", { class: "cap" }, `все зарегистрированные${tot.on ? ` на ${short(tot.on)}` : ""}, не только пришедшие за период · ` +
@@ -2475,7 +2506,7 @@ function viewLk(root) {
         }
       }
     };
-    if (!ready) draw();
+    draw();
   }));
 
   // ── Карточки рекомендаций
@@ -2576,11 +2607,10 @@ function viewLk(root) {
     ready ? "В сводке охват и выполнение считаются по разным клиентам. "+lkRegistrationHelp+" "+lkConversionHelp(lk,days)+" " +
     "Охват ЛК учитывает тех, у кого кабинет был хотя бы в один из дней визита. Карточки относятся к студии и дате записи. "
     : "В верхних плитках каждый клиент учитывается один раз за период. ",
-    "В графиках и таблицах — визиты: клиенты с визитом «клиент пришёл» в YClients по дням, за неделю и месяц дни " +
+    "В детализации карточек рекомендаций учитываются визиты со статусом «клиент пришёл» в YClients. За неделю и месяц дни " +
     "складываются (клиент, который пришёл дважды, — два визита). «Уже с карточкой» — у клиента была карточка рекомендаций " +
     `с прошлого визита не старше ${lk.with_card_days || 120} дней: новую ему не заполняют. «Заполнение» — у кого карточки не было и к этому визиту её ` +
     "заполнили (в том числе позже — цифры прошлых дней уточняются). " +
-    "В подробных графиках регистрации относятся к первой карточке клиента в YClients. В таблице «Зарегистрировались» учитывает и регистрации позже дня визита. " +
     "По экспертам — сотрудник записи, только эксперты по лицу: эксперты по телу карточки не заполняют; клиент, который был у двух сотрудников, засчитан каждому. " +
     "«Пользователи кабинета» — все зарегистрированные за всё время по последний день данных, по студии последнего визита; «Активные» — кто заходил " +
     "в кабинет за период (каждый зарегистрированный хотя бы раз заходил). Оценки визитов из кабинета — в разделе «Отзывы»."));
