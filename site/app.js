@@ -1891,10 +1891,55 @@ const lkRegistrationHelp = "Все новые аккаунты по дате р�
 function lkRule(lk, days) {
   const start = lk.summary.periods[days[0]+":"+days.at(-1)]?.all?.windowFrom;
   if (!start || days.at(-1)<start) return "В день визита";
-  return days[0]>=start ? "За 24 ч с начала визита" : "До "+short(start)+" — в день визита, с "+short(start)+" — за 24 ч";
+  return days[0]>=start ? "За 24 ч с начала визита" : "До "+short(start)+" — в день визита, с "+short(start)+" — за 24 ч с начала визита";
 }
 function lkConversionHelp(lk,days) {
   return "Конверсия среди пришедших без ЛК. "+lkRule(lk,days)+". При расчёте за 24 часа учитываем регистрацию с начала визита, в том числе на следующий день. Если визитов несколько, регистрацию относим к последнему перед ней. Пока не прошли сутки, результат предварительный.";
+}
+const lkFillHelp = "Выполнение считаем среди посетителей без актуальной карточки. Исключаем тех, кто за выбранный интервал был только у экспертов по телу. Если клиент был и у других экспертов, учитываем его один раз. Карточку относим к дате визита, даже если её заполнили позже.";
+function lkCardRange(lk, days, studio = state.studio) {
+  const row = lkRange(lk.summary.periods, days, studio);
+  if (!row || !row.expected) return row;
+  // Номер клиента общий для всех дней и студий одной выгрузки.
+  // Сначала собираем весь интервал, чтобы не исключить смешанные визиты.
+  const people = new Map(), other = new Set();
+  const unavailable = { ...row, expected:null, filled:null, missingKinds:true };
+  for (const day of days) {
+    for (const [name, data] of Object.entries(lk.days?.[day]?.studios || {})) {
+      if (studio && name !== studio) continue;
+      for (const expert of Object.values(data.experts || {})) {
+        if (!Array.isArray(expert.clients)) return unavailable;
+        for (const [id, status] of expert.clients) {
+          if (expert.kind !== "body") other.add(id);
+          // 0 — уже была, 1 — не заполнили, 2 — заполнили.
+          people.set(id, Math.max(people.get(id) || 0, status));
+        }
+      }
+    }
+  }
+  let expected = 0, filled = 0, excluded = 0, excludedFilled = 0;
+  for (const [id, status] of people) {
+    if (!status) continue;
+    expected++;
+    if (status === 2) filled++;
+    if (other.has(id)) continue;
+    excluded++;
+    if (status === 2) excludedFilled++;
+  }
+  if (people.size !== row.visits || expected !== row.expected || filled !== row.filled) return unavailable;
+  return { ...row, expected:expected-excluded, filled:filled-excludedFilled, excluded };
+}
+function lkOutcome(base, count, registration) {
+  const one = plural(base,"человек","человека","человек");
+  const came = plural(base,"пришёл","пришли","пришли");
+  const visitors = came+" "+base.toLocaleString("ru-RU")+" "+one+". ";
+  const n = count.toLocaleString("ru-RU");
+  if (registration) return "Без ЛК "+visitors+(count
+    ? "Из них "+n+" "+plural(count,"зарегистрировался","зарегистрировались","зарегистрировались")+"."
+    : "Никто из них не зарегистрировался.");
+  return "Без актуальной карточки "+visitors+(count
+    ? "Для "+n+" из них заполнили карточку по итогам визита."
+    : "Никому из них карточку не заполнили.");
 }
 function lkOverview(lk, days) {
   const studio = state.studio, scope = studio || "all";
@@ -1906,9 +1951,7 @@ function lkOverview(lk, days) {
   const at = tot.on ? "На " + longDay(tot.on) : "На дату обновления";
   const date = periodCaption(days);
   function read(range) {
-    const rows = summary?.periods?.[range[0] + ":" + range[range.length - 1]];
-    if (rows?.all) return rows[scope] || { visits: 0, cards: 0, joined: 0, account: 0, eligible: 0, card: 0, filled: 0, expected: 0 };
-    return null;
+    return lkCardRange(lk, range, studio);
   }
   const now = read(days);
   const partial = isMonthly(state.period) ? days.at(-1) !== lastOfMonth(days[0].slice(0, 7))
@@ -1927,10 +1970,14 @@ function lkOverview(lk, days) {
   function ratio(title, key, base, who) {
     const rate = row => row?.[key] == null ? null : pct(row[key], row[base]);
     const item = tile({ label: title, value: fmtPct(rate(now)),
-      sub: key==="joined" && now?.missingTime ? "Нет времени части визитов" : now?.[key] == null ? "Нет данных" : now[base] ? number(now[key]) + " из " + number(now[base]) + " " + who
-        : base === "visits" || !now.visits ? "Нет посетителей" : base === "eligible" ? "У всех уже был ЛК" : "Всем хватало действующей карточки",
+      sub: key==="joined" && now?.missingTime ? "Нет времени части визитов" :
+        key==="filled" && now?.missingKinds ? "Не хватает данных по экспертам" :
+        now?.[key] == null ? "Нет данных" : now[base] ?
+          (base==="visits" ? number(now[key])+" из "+number(now[base])+" "+who : lkOutcome(now[base],now[key],key==="joined"))
+        : !now.visits ? "Нет посетителей" : base==="eligible" ? "У всех уже был ЛК" : "Карточки заполнять не требовалось",
       delta: { now: rate(now), before: key==="joined" && rule!==lkRule(lk,compare) ? null : rate(prev), unit: "pp", better: "up", label } });
     if (key==="joined") item.append(el("div",{class:"sub"},rule,now?.provisional?" · предварительно":""));
+    if (key==="filled" && now?.excluded) item.append(el("div",{class:"sub"},"Не учли тех, кто был только у экспертов по телу ("+number(now.excluded)+")."));
     return item;
   }
   function block(title, ...items) {
@@ -1943,7 +1990,7 @@ function lkOverview(lk, days) {
     });
     const help = title === "Личный кабинет"
       ? lkRegistrationHelp+" Охват — доля посетителей с ЛК хотя бы в один день визита. "+lkConversionHelp(lk,days)
-      : "В итоге учтены все клиенты с действующей карточкой, включая тех, у кого нет ЛК. Охват считаем среди всех посетителей. Выполнение — среди тех, кто пришёл без актуальной карточки.";
+      : "В итоге учтены все клиенты с действующей карточкой, включая тех, у кого нет ЛК. Охват считаем среди всех посетителей. "+lkFillHelp;
     return el("section", { class: "card" }, el("h2", {}, title, lkInfo(title, help)),
       el("div", { class: "lk-metrics" }, items));
   }
@@ -1956,12 +2003,12 @@ function lkOverview(lk, days) {
         tile({label:"Новые регистрации",value:number(regs),sub:"Все каналы · "+date,
           delta:{now:regs,before:partial&&compare.length<days.length?null:lkRegistrations(lk,compare),unit:"pct",better:"up",label}}),
         ratio("Охват ЛК", "account", "visits", "посетителей"),
-        ratio("Конверсия в регистрацию", "joined", "eligible", "пришедших без ЛК")),
+        ratio("Конверсия в регистрацию", "joined", "eligible")),
       block("Карточки рекомендаций",
         tile({ label: "Клиенты с актуальной карточкой", value: number(current), sub: at + " · до " + (lk.with_card_days || 120) + " дней" }),
         count("Заполнено карточек", "cards", "К визитам за " + date),
         ratio("Охват рекомендациями", "card", "visits", "посетителей"),
-        ratio("Выполнение по заполнению", "filled", "expected", "клиентов без карточки"))));
+        ratio("Выполнение по заполнению", "filled", "expected"))));
 }
 
 function lkRatings(days, studio = state.studio) {
@@ -2118,7 +2165,7 @@ function lkInfo(title, text) {
 function lkRange(rows, days, studio = state.studio) {
   const r = rows?.[days[0] + ":" + days.at(-1)];
   if (!r?.all) return null;
-  return r[studio || "all"] || { visits: 0, eligible: 0, joined: 0, account: 0, active: 0, days: 0, returned: 0 };
+  return r[studio || "all"] || { visits: 0, eligible: 0, joined: 0, account: 0, active: 0, days: 0, returned: 0, cards:0, card:0, expected:0, filled:0 };
 }
 function lkChoice(names, picked, select) {
   return el("div", { class: "seg kind lk-choice" }, names.map((name,i) => el("button", {
@@ -2493,7 +2540,7 @@ function lkCardCharts(body,lk,days) {
     if(canGroup)controls.append(lkChoice(["По дням","По неделям"],+weekly,i=>{weekly=!!i;redraw()}));
     const point=(ds,key)=>{
       if(!ds.length)return {};
-      const end=ds.at(-1),r=lkRange(history,key==="activeCards"?[end]:ds,studio);
+      const end=ds.at(-1),r=key==="rate"?lkCardRange(lk,ds,studio):lkRange(history,key==="activeCards"?[end]:ds,studio);
       if(!r)return {};
       if(key==="activeCards"){
         if(history[end+":"+end]?.all?.activeCards!=null)return {value:r.activeCards??0};
@@ -2538,7 +2585,7 @@ function lkCardCharts(body,lk,days) {
       left.append(el("p",{class:"cap"},key==="cards"?"Количество карточек по дате визита":"Клиенты с действующей карточкой на конец дня"),
         graph([[key,key==="cards"?"Заполнено":"С актуальной карточкой","--lk-purple"]]));
     }
-    plots.replaceChildren(left,lkPanel("Охват и выполнение","Охват — среди всех посетителей. Выполнение — среди пришедших без действующей карточки. Каждый человек учитывается один раз за интервал.",
+    plots.replaceChildren(left,lkPanel("Охват и выполнение","Охват — среди всех посетителей. "+lkFillHelp,
       graph([["coverage","Охват","--calls"],["rate","Выполнение","--lk-purple"]],true)));
     slots=charts.slice(start);
   }
@@ -2577,7 +2624,7 @@ function lkCardExperts(lk,days) {
 }
 function lkCardBreakdown(lk,days,expert,t) {
   const toRow=s=>{
-    const r=lkRange(lk.summary.periods,days,s);
+    const r=lkCardRange(lk,days,s);
     if(!r)return null;
     return {name:s||lkAllLabel(),total:r.visits,cards:r.cards||0,coverage:pct(r.card,r.visits),
       need:r.expected,filled:r.filled,rate:pct(r.filled,r.expected)};
@@ -2605,7 +2652,7 @@ function lkCardBreakdown(lk,days,expert,t) {
   const caption=expert?"Показатели по экспертам":"Показатели по студиям";
   const tip=expert?(legacy?"В этой выгрузке показатели экспертов доступны только по визитам.":
     "Каждый клиент учитывается один раз у каждого эксперта. Если карточку заполнил третий эксперт, у первых двух остаётся пропуск, а из рабочих списков клиент исчезает. Эксперты по телу исключены."):
-    "Каждый посетитель считается один раз в студии и один раз в итогах сети. Карточек может быть несколько. В студии учтены все направления.";
+    "Каждый посетитель считается один раз в студии и один раз в итогах сети. Карточек может быть несколько. "+lkFillHelp;
   const selected=()=>rows.filter(r=>(!only.checked||r.work)&&r.name.toLowerCase().includes(search.value.trim().toLowerCase()))
     .sort((a,b)=>a[key]==null?+(b[key]!=null):b[key]==null?-1:dir*(typeof a[key]==="string"?a[key].localeCompare(b[key],"ru"):a[key]-b[key])||a.name.localeCompare(b.name,"ru"));
   const value=(r,k)=>k==="coverage"||k==="rate"?fmtPct(r[k]):r[k];
@@ -2832,7 +2879,7 @@ function viewLk(root) {
     ready ? "В сводке охват и выполнение считаются по разным клиентам. "+lkRegistrationHelp+" "+lkConversionHelp(lk,days)+" " +
     "Охват ЛК учитывает тех, у кого кабинет был хотя бы в один из дней визита. Карточки относятся к студии и дате записи. "
     : "В верхних плитках каждый клиент учитывается один раз за период. ",
-    ready ? "В охвате и выполнении каждый посетитель учитывается один раз за выбранный интервал. В таблице экспертов исключены специалисты по телу. Один клиент может встречаться у нескольких экспертов." :
+    ready ? "В охвате и выполнении каждый посетитель учитывается один раз за выбранный интервал. В выполнении не учитываем тех, кто был только у экспертов по телу. Один клиент может встречаться у нескольких экспертов." :
     "В детализации карточек рекомендаций учитываются визиты со статусом «клиент пришёл» в YClients. За неделю и месяц дни " +
     "складываются (клиент, который пришёл дважды, — два визита). «Уже с карточкой» — у клиента была карточка рекомендаций " +
     `с прошлого визита не старше ${lk.with_card_days || 120} дней: новую ему не заполняют. «Заполнение» — у кого карточки не было и к этому визиту её ` +
