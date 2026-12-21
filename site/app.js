@@ -1783,6 +1783,11 @@ const lkRegions = () => ((lkData() && lkData().regions) || []).filter(s => !DATA
 const lkStudios = () => [...DATA.studios, ...lkRegions()];
 const lkAllLabel = () => (lkRegions().length ? "Сеть и города" : allLabel());
 
+function lkBodyOnly(studio, staffId, expert) {
+  // В Уфе этот специалист работает и по лицу, и по телу. ID записи сотрудника в YClients.
+  return expert.kind === "body" && !(studio === "Уфа" && String(staffId) === "3682515");
+}
+
 // Сумма по дням: пришли, карточка на визите, уже была карточка, заполнили (у кого не было), с карточкой,
 // зарегистрированы до визита и после; по экспертам — то же и клиенты без карточки (кому дозаполнить).
 // studio — название студии, список названий (итог по нескольким студиям) или пусто — все студии раздела.
@@ -1802,7 +1807,7 @@ function lkTotals(days, studio = state.studio) {
       for (const [id, e] of Object.entries(r.experts || {})) {
         // Заказчица, 15.12: «в детализации по экспертам отображаем только экспертов по лицу, тк эксперты по телу
         // не должны заполнять карточки» — должность из YClients (кабинет: kind = body)
-        if (e.kind === "body") continue;
+        if (lkBodyOnly(name,id,e)) continue;
         const key = `${name}|${id}`;
         if (!t.experts.has(key)) t.experts.set(key, { studio: name, name: e.name || "без имени", visits: 0, cards: 0, had: 0, filled: 0, withCard: 0, missing: [] });
         const a = t.experts.get(key);
@@ -1907,10 +1912,11 @@ function lkCardRange(lk, days, studio = state.studio) {
   for (const day of days) {
     for (const [name, data] of Object.entries(lk.days?.[day]?.studios || {})) {
       if (studio && name !== studio) continue;
-      for (const expert of Object.values(data.experts || {})) {
+      for (const [staffId,expert] of Object.entries(data.experts || {})) {
         if (!Array.isArray(expert.clients)) return unavailable;
+        const bodyOnly = lkBodyOnly(name,staffId,expert);
         for (const [id, status] of expert.clients) {
-          if (expert.kind !== "body") other.add(id);
+          if (!bodyOnly) other.add(id);
           // 0 — уже была, 1 — не заполнили, 2 — заполнили.
           people.set(id, Math.max(people.get(id) || 0, status));
         }
@@ -2600,11 +2606,13 @@ function lkCardExperts(lk,days) {
     for(const [studio,row] of Object.entries(lk.days?.[d]?.studios||{})){
       if(state.studio&&studio!==state.studio)continue;
       for(const [id,x] of Object.entries(row.experts||{})){
-        if(x.kind==="body")continue;
+        if(lkBodyOnly(studio,id,x))continue;
         const key=studio+"|"+id;
         if(!groups.has(key))groups.set(key,{name:x.name||"Без имени",studio,people:new Map(),tasks:new Map()});
         const r=groups.get(key);
         if(!Array.isArray(x.clients))return null;
+        // Для исходного типа body сервер не передаёт контакты на дозаполнение.
+        if(x.kind==="body" && x.clients.some(([,status])=>status===1))r.noTasksData=true;
         for(const [number,status,index] of x.clients){
           r.people.set(number,Math.max(r.people.get(number)||0,status));
           if(index==null||status!==1)continue;
@@ -2615,11 +2623,12 @@ function lkCardExperts(lk,days) {
       }
     }
   }
-  return [...groups.values()].map(({name,studio,people,tasks})=>{
+  return [...groups.values()].map(({name,studio,people,tasks,noTasksData})=>{
     const statuses=[...people.values()];
     const need=statuses.filter(v=>v>0).length,filled=statuses.filter(v=>v===2).length;
     const contacts=[...tasks.entries()].filter(([id])=>people.get(id)!==2).map(([,p])=>({...p,dates:[...new Set(p.dates)].sort().reverse()}));
-    return {name,studio,total:people.size,need,filled,miss:need-filled,rate:pct(filled,need),work:contacts.length,contacts};
+    const work=noTasksData && need>filled ? null : contacts.length;
+    return {name,studio,total:people.size,need,filled,miss:need-filled,rate:pct(filled,need),work,contacts};
   });
 }
 function lkCardBreakdown(lk,days,expert,t) {
@@ -2655,7 +2664,7 @@ function lkCardBreakdown(lk,days,expert,t) {
     "Каждый посетитель считается один раз в студии и один раз в итогах сети. Карточек может быть несколько. "+lkFillHelp;
   const selected=()=>rows.filter(r=>(!only.checked||r.work)&&r.name.toLowerCase().includes(search.value.trim().toLowerCase()))
     .sort((a,b)=>a[key]==null?+(b[key]!=null):b[key]==null?-1:dir*(typeof a[key]==="string"?a[key].localeCompare(b[key],"ru"):a[key]-b[key])||a.name.localeCompare(b.name,"ru"));
-  const value=(r,k)=>k==="coverage"||k==="rate"?fmtPct(r[k]):r[k];
+  const value=(r,k)=>k==="coverage"||k==="rate"?fmtPct(r[k]):k==="work"&&r.work===null?"Нет данных":r[k];
   function withTotal(data){
     const total=!expert&&toRow("");
     return total?[...data,{...total,overall:true}]:data;
@@ -2676,11 +2685,11 @@ function lkCardBreakdown(lk,days,expert,t) {
       dir=key===k?-dir:typeof rows[0]?.[k]==="string"?1:-1;key=k;page=0;draw();
     },"rec-sort"));
     const lines=withTotal(expert?data.slice(page*10,page*10+10):data).map(r=>{
-      const open=r.overall?null:()=>expert?lkContacts(days,r.contacts,"expert",r):setStudio(r.name);
+      const open=r.overall||r.work===null?null:()=>expert?lkContacts(days,r.contacts,"expert",r):setStudio(r.name);
       return el("tr",{class:r.overall?"total":open?"click":"",onclick:open},cols.map(([k,label])=>{
         let val=value(r,k);
         if(k==="rate"&&r.rate!=null)val=[el("span",{class:"rec-meter"},el("i",{style:"width:"+r.rate+"%"})),val];
-        if(k==="work")val=el("b",{class:"rec-live"},val+" ›");
+        if(k==="work"&&r.work!==null)val=el("b",{class:"rec-live"},val+" ›");
         if(k==="name"&&open)val=lkButton(val,e=>{e.stopPropagation();open()});
         return el("td",{"data-l":label},val);
       }));

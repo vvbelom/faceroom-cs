@@ -2,13 +2,14 @@
 "use strict";
 const assert = require("node:assert/strict");
 const src = require("node:fs").readFileSync(require("node:path").join(__dirname, "../site/app.js"), "utf8");
-const functions = ["lkRange", "lkCardRange", "lkOutcome", "plural", "lkRule"].map(name => {
+const functions = ["lkBodyOnly","lkCardExperts","lkRange", "lkCardRange", "lkOutcome", "plural", "lkRule"].map(name => {
   const start = src.indexOf("function " + name + "(");
   assert(start >= 0);
   return src.slice(start,src.indexOf("\n}",start)+2);
 });
-const {lkCardRange,lkOutcome,lkRule} = new Function("short", functions.join("\n") +
-  "\nreturn {lkCardRange,lkOutcome,lkRule};")(s=>s.slice(8)+"."+s.slice(5,7));
+const state={studio:""};
+const {lkCardRange,lkOutcome,lkRule,lkCardExperts} = new Function("short","state","pct", functions.join("\n") +
+  "\nreturn {lkCardRange,lkOutcome,lkRule,lkCardExperts};")(s=>s.slice(8)+"."+s.slice(5,7),state,(n,d)=>d?Math.round(100*n/d):null);
 const a = "2026-12-14", b = "2026-12-20";
 const make = (kind,...clients) => ({kind,clients});
 const first = {experts:{
@@ -44,4 +45,27 @@ assert.match(lkOutcome(1,0,false),/пришёл 1 человек.*Никому/)
 delete first.experts.face.clients;
 assert.equal(read([a,b]).expected,null);
 assert.equal(read([a,b]).card,5);
+// Только нужный сотрудник нужной студии. Повторный визит не увеличивает итог.
+const fill = {visits:5,expected:5,filled:4,card:4,cards:4};
+const sample = {
+  days:{
+    [a]:{studios:{
+      "Уфа":{experts:{3682515:make("body",[1,1],[2,1]),20:make("body",[3,2])}},
+      "Пушкарская":{experts:{3682515:make("body",[4,2]),21:make("body",[5,2])}}
+    }},
+    [b]:{studios:{"Уфа":{experts:{3682515:make("body",[1,2])}}}}
+  },
+  summary:{periods:{[a+":"+b]:{all:fill,"Уфа":{visits:3,expected:3,filled:2}}}}
+};
+assert.deepEqual(lkCardRange(sample,[a,b]),{...fill,expected:2,filled:1,excluded:3});
+const experts=lkCardExperts(sample,[a,b]);
+assert.equal(experts.length,1);
+assert.equal(experts[0].studio,"Уфа");
+assert.equal(experts[0].rate,50);
+assert.equal(experts[0].work,null);
+state.studio="Уфа";
+assert.deepEqual(lkCardRange(sample,[a,b]),{visits:3,expected:2,filled:1,excluded:1});
+assert.equal(lkCardExperts(sample,[a,b]).length,1);
+state.studio="Пушкарская";
+assert.equal(lkCardExperts(sample,[a,b]).length,0);
 console.log("OK: LK cards");
