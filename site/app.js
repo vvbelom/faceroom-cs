@@ -1898,8 +1898,9 @@ function lkRule(lk, days) {
   if (!start || days.at(-1)<start) return "В день визита";
   return days[0]>=start ? "За 24 ч с начала визита" : "До "+short(start)+" — в день визита, с "+short(start)+" — за 24 ч с начала визита";
 }
-function lkConversionHelp(lk,days) {
-  return "Конверсия среди пришедших без ЛК. "+lkRule(lk,days)+". При расчёте за 24 часа учитываем регистрацию с начала визита, в том числе на следующий день. Если визитов несколько, регистрацию относим к последнему перед ней. Пока не прошли сутки, результат предварительный.";
+function lkConversionHelp(lk,days,provisional=false) {
+  return "Конверсия среди пришедших без ЛК. "+lkRule(lk,days)+". При расчёте за 24 часа учитываем регистрацию с начала визита, в том числе на следующий день. Если визитов несколько, регистрацию относим к последнему перед ней. "+
+    (provisional?"Конверсия за выбранный период предварительная — с начала некоторых визитов прошло меньше суток.":"Пока не прошли сутки, результат предварительный.");
 }
 const lkFillHelp = "Выполнение считаем среди посетителей без актуальной карточки. Исключаем тех, кто за выбранный интервал был только у экспертов по телу. Если клиент был и у других экспертов, учитываем его один раз. Карточку относим к дате визита, даже если её заполнили позже.";
 function lkCardRange(lk, days, studio = state.studio) {
@@ -1936,16 +1937,14 @@ function lkCardRange(lk, days, studio = state.studio) {
   return { ...row, expected:expected-excluded, filled:filled-excludedFilled, excluded };
 }
 function lkOutcome(base, count, registration) {
-  const one = plural(base,"человек","человека","человек");
-  const came = plural(base,"пришёл","пришли","пришли");
-  const visitors = came+" "+base.toLocaleString("ru-RU")+" "+one+". ";
+  const visitors = base===1 ? "пришёл 1 человек, " : "пришли "+base.toLocaleString("ru-RU")+", ";
   const n = count.toLocaleString("ru-RU");
   if (registration) return "Без ЛК "+visitors+(count
-    ? "Из них "+n+" "+plural(count,"зарегистрировался","зарегистрировались","зарегистрировались")+"."
-    : "Никто из них не зарегистрировался.");
-  return "Без актуальной карточки "+visitors+(count
-    ? "Для "+n+" из них заполнили карточку по итогам визита."
-    : "Никому из них карточку не заполнили.");
+    ? "из них "+n+" "+plural(count,"зарегистрировался","зарегистрировались","зарегистрировались")+"."
+    : "никто не зарегистрировался.");
+  return "Без карточки "+visitors+(count
+    ? "для "+n+" из них заполнили рекомендации."
+    : "никому не заполнили рекомендации.");
 }
 function lkOverview(lk, days) {
   const studio = state.studio, scope = studio || "all";
@@ -1982,7 +1981,6 @@ function lkOverview(lk, days) {
           (base==="visits" ? number(now[key])+" из "+number(now[base])+" "+who : lkOutcome(now[base],now[key],key==="joined"))
         : !now.visits ? "Нет посетителей" : base==="eligible" ? "У всех уже был ЛК" : "Карточки заполнять не требовалось",
       delta: { now: rate(now), before: key==="joined" && rule!==lkRule(lk,compare) ? null : rate(prev), unit: "pp", better: "up", label } });
-    if (key==="joined") item.append(el("div",{class:"sub"},rule,now?.provisional?" · предварительно":""));
     if (key==="filled" && now?.excluded) item.append(el("div",{class:"sub"},"Не учли тех, кто был только у экспертов по телу ("+number(now.excluded)+")."));
     return item;
   }
@@ -1995,7 +1993,7 @@ function lkOverview(lk, days) {
         index ? "За период" : "Всего"));
     });
     const help = title === "Личный кабинет"
-      ? lkRegistrationHelp+" Охват — доля посетителей с ЛК хотя бы в один день визита. "+lkConversionHelp(lk,days)
+      ? lkRegistrationHelp+" Охват — доля посетителей с ЛК хотя бы в один день визита. "+lkConversionHelp(lk,days,now?.provisional)
       : "В итоге учтены все клиенты с действующей карточкой, включая тех, у кого нет ЛК. Охват считаем среди всех посетителей. "+lkFillHelp;
     return el("section", { class: "card" }, el("h2", {}, title, lkInfo(title, help)),
       el("div", { class: "lk-metrics" }, items));
