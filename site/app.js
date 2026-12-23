@@ -18,6 +18,8 @@ const ORG_DEFAULT = { id: "faceroom", name: "FaceRoom", all_label: "Вся се�
 const org = () => Object.assign({}, ORG_DEFAULT, (DATA && DATA.org) || {});
 const allLabel = () => org().all_label;
 const state = { tab: "calls", studio: "", period: "cur_week", query: "",
+                otherPeriod: "today",                      // период «Плана коммуникаций», см. switchTab
+                planFilter: { type: new Set(), status: new Set(), outcome: new Set() }, planGrain: "day",
                 tagFilter: { calls: new Set(), messages: new Set() }, listFilter: {}, reviewsKind: "public", admin: "",
                 dynSlice: { messages: "day", calls: "day" },
                 // «Конверсии» клиники: режим (contacts — по обращениям, people — по клиентам), канал, группа
@@ -141,6 +143,9 @@ const PERIODS = [
   { id: "cur_month", label: "Текущий месяц" },
   { id: "prev_month", label: "Прошлый месяц" },
 ];
+// Работа на сегодня есть только у «Плана коммуникаций» — остальные разделы показывают прошедшие дни.
+const PERIOD_TODAY = { id: "today", label: "Сегодня" };
+const periodsOf = tab => (tab === "plan" ? [PERIOD_TODAY, ...PERIODS] : PERIODS);
 function yesterday() { return addDays(DATA.today, -1); }
 const mondayOf = s => { const d = parseDay(s); const k = (d.getDay() + 6) % 7; d.setDate(d.getDate() - k); return iso(d); };
 const firstOfMonth = s => s.slice(0, 8) + "01";
@@ -168,6 +173,7 @@ const isMonthly = p => p === "cur_month" || p === "prev_month" || !!monthOf(p);
 
 function periodDays(p = state.period) {
   const end = yesterday();
+  if (p === "today") return [DATA.today];
   if (p === "1d") return [end];
   if (p === "cur_week") return dayRange(mondayOf(end), end);
   if (p === "prev_week") { const sun = addDays(mondayOf(end), -1); return dayRange(mondayOf(sun), sun); }
@@ -3054,6 +3060,190 @@ function viewDynamics(root) {
     "Что не входит в конверсию («Не считали»), — как в разделах «Звонки» и «Переписки»."));
 }
 
+// ── Раздел «План коммуникаций» ─────────────────────────────────────────────
+// Доска заказчицы 23.12.2026: кому из клиентов сегодня позвонить или написать, сделали ли это и чем
+// кончилось. Строка DATA.plan.rows — касание: клиент из списка Power BI на день d. Всё считает сборка
+// (wahelp-daily-bot, cs_dashboard/contact_plan.py — там же правила переноса): h — что было по дням
+// [[день, статус, время]], st / on / at — итоговый статус, день и время касания, o — чем кончилось,
+// b — день записи, c — что ответил, w — почему в работе сегодня.
+// DATA.plan.days — цифры по студиям за все дни: списки людей хранятся только за последние месяцы.
+const planData = () => (DATA && DATA.plan) || null;
+const PLAN_TYPES = { "3d": "3 д после 1 визита", "14d": "14 д, 3+ визита", "90d": "90 д, 3+ визита" };
+const PLAN_STATUS = { work: ["в работу", "t-unbooked"], call: ["позвонили", "t-primary"], na: ["позвонили", "t-issue"],
+                      msg: ["написали", "t-primary"], skip: ["пропуск", "t-bad"], unknown: ["нет данных", "t-issue"] };
+const PLAN_OUTCOME = { booked: ["запись", "t-primary"], ans: ["ответ", "t-unbooked"], none: ["нет ответа", "t-issue"] };
+
+// ── расчёт плана: начало ──
+const PLAN_DONE = ["call", "msg", "na"];        // звонок без ответа — тоже касание
+// Один день — всё, что в этот день было в работе, вместе с переносами, и статус именно за него.
+// Неделя и месяц — касания, запланированные на эти дни, с итоговым статусом: пропустили в понедельник
+// и позвонили во вторник — это одно выполненное касание, а не пропуск и звонок.
+function planRows(plan, days, studio, today) {
+  const rows = plan.rows.filter(r => !studio || r.s === studio);
+  const day = days[0];
+  if (days.length > 1) return rows.filter(r => r.d >= day && r.d <= days[days.length - 1]).map(r => ({ ...r, view: r.st }));
+  if (day === today) return plan.today === today ? rows.filter(r => r.w).map(r => ({ ...r, view: "work", o: "", c: "" })) : [];
+  return rows.flatMap(r => {
+    const was = (r.h || []).find(x => x[0] === day);
+    if (!was) return [];
+    // Итог относится к последнему касанию. Пропустили, а клиент записался сам — запись показываем.
+    const own = r.on === day || (was[1] === "skip" && !r.on);
+    return [{ ...r, view: was[1], on: day, at: was[2], o: own ? r.o : was[1] === "na" ? "none" : "", c: own ? r.c : "" }];
+  });
+}
+function planSummary(rows) {
+  const n = f => rows.filter(f).length;
+  return { total: rows.length, call: n(r => r.view === "call"), msg: n(r => r.view === "msg"), na: n(r => r.view === "na"),
+           skip: n(r => r.view === "skip"), booked: n(r => PLAN_DONE.includes(r.view) && r.o === "booked"),
+           retry: n(r => r.view === "na" && r.w), missed: n(r => r.view === "skip" && r.w),
+           why: { new: n(r => r.w === "new"), missed: n(r => r.w === "missed"), retry: n(r => r.w === "retry") } };
+}
+// known — есть ли что показать: без плана (раздел ведётся с DATA.plan.since) и без журналов на графике разрыв, а не ноль
+function planTotals(plan, days, studio) {
+  const t = { plan: 0, call: 0, msg: 0, na: 0, skip: 0, unknown: 0, booked: 0 };
+  const rows = days.flatMap(d => Object.entries(plan.days[d] || {}));
+  for (const [name, r] of rows) if (!studio || name === studio) for (const k of Object.keys(t)) t[k] += r[k] || 0;
+  return { ...t, done: t.call + t.msg + t.na, known: rows.length > 0 && !(t.plan && t.unknown === t.plan) };
+}
+// Внутри группы фильтров — «или», между группами — «и»: «14 д» + «90 д» + «Пропуск».
+const planMatch = (r, f) => (!f.type.size || f.type.has(r.t))
+  && (!f.status.size || f.status.has(r.view === "na" ? "call" : r.view === "work" ? r.w : r.view))
+  && (!f.outcome.size || f.outcome.has(r.o));
+// ── расчёт плана: конец ──
+
+function planTiles(plan, days) {
+  if (days.length === 1) {
+    const s = planSummary(planRows(plan, days, state.studio, DATA.today));
+    if (state.period === "today") return [
+      tile({ label: "В работу сегодня", value: String(s.total), sub: plural(s.total, "контакт", "контакта", "контактов") }),
+      tile({ label: "Новые", value: String(s.why.new), sub: "по списку на сегодня" }),
+      tile({ label: "Пропущенные", value: String(s.why.missed), sub: "с начала недели, никто не позвонил и не написал" }),
+      tile({ label: "Вчера не дозвонились", value: String(s.why.retry), sub: "вторая и последняя попытка" })];
+    return [
+      tile({ label: "Было в работе", value: String(s.total), sub: s.booked ? `записались ${s.booked}` : plural(s.total, "контакт", "контакта", "контактов") }),
+      tile({ label: "Позвонили", value: String(s.call), sub: s.na ? `ещё ${s.na} не дозвонились${s.retry ? `, на сегодня перенесли ${s.retry}` : ""}` : "поговорили с клиентом" }),
+      tile({ label: "Написали", value: String(s.msg) }),
+      tile({ label: "Пропустили", value: String(s.skip), sub: s.missed ? `на сегодня перенесли ${s.missed}` : s.skip ? "на сегодня не переносятся" : "" })];
+  }
+  const t = planTotals(plan, days, state.studio), b = planTotals(plan, prevDays(days), state.studio), label = periodLabel();
+  const share = (what, of, better) => ({ now: pct(t[what], t[of]), before: pct(b[what], b[of]), unit: "pp", better, label });
+  return [
+    tile({ label: "Запланировано", value: String(t.plan), sub: plural(t.plan, "касание", "касания", "касаний") }),
+    tile({ label: "Выполнено", key: "--primary", value: fmtPct(pct(t.done, t.plan)),
+           sub: t.plan ? `${t.done} из ${t.plan} · позвонили ${t.call + t.na}, написали ${t.msg}` : "", delta: share("done", "plan", "up") }),
+    tile({ label: "Записались", value: fmtPct(pct(t.booked, t.done)), sub: t.done ? `${t.booked} из ${t.done} выполненных` : "",
+           delta: share("booked", "done", "up") }),
+    tile({ label: "Пропуски", key: "--bad", value: fmtPct(pct(t.skip, t.plan)), sub: t.plan ? `${t.skip} из ${t.plan}` : "",
+           delta: share("skip", "plan", "down") })];
+}
+
+function planChart(plan, days) {
+  const card = el("div", { class: "card" });
+  const draw = () => {
+    const grain = isMonthly(state.period) ? state.planGrain : "day";
+    const steps = lkSteps(days, grain).map(x => ({ ...x, t: planTotals(plan, x.days, state.studio) }));
+    const val = f => steps.map(x => (x.t.known ? x.t[f] : null));
+    card.textContent = "";
+    card.append(el("h2", {}, "Выполненные касания и пропуски"),
+      el("p", { class: "cap" }, `${state.studio || allLabel()} · ${periodCaption(days)} · по дню, на который касание запланировано`));
+    if (isMonthly(state.period)) card.append(el("div", { class: "seg kind", role: "group", "aria-label": "Шаг графика" },
+      [["day", "По дням"], ["week", "По неделям"]].map(([id, name]) => el("button", { type: "button",
+        "aria-pressed": String(grain === id), onclick: () => { state.planGrain = id; withCharts(draw); } }, name))));
+    card.append(chart({ kind: "line", integer: true, labels: steps.map(x => x.label), tipTitle: i => steps[i].title,
+      aria: "Выполненные касания и пропуски",
+      series: [{ name: "Выполнено", color: "--primary", values: val("done") }, { name: "Пропуски", color: "--bad", values: val("skip") }] }));
+  };
+  draw();
+  return card;
+}
+
+function planTable(rows) {
+  const tag = ([label, cls]) => el("span", { class: `tag ${cls}` }, label);
+  const small = text => (text ? el("div", { class: "plan-sub" }, text) : null);
+  const status = r => {
+    if (r.view === "work") return { new: "", missed: `пропущен с ${short(r.d)}`, retry: "вчера не дозвонились" }[r.w];
+    if (r.view === "skip") return r.w && state.period === "1d" ? "в работе сегодня" : "";
+    return [r.on && r.on !== r.d ? short(r.on) : "", r.at, r.view === "na" ? "не дозвонились" : ""].filter(Boolean).join(", ");
+  };
+  return el("div", { class: "tbl-wrap" }, el("table", { class: "ppl" },
+    el("thead", {}, el("tr", {}, ["Дата", "Студия", "Клиент", "Тип касания", "Статус", "Итог"].map(h => el("th", {}, h)))),
+    el("tbody", {}, rows.map(r => el("tr", {},
+      el("td", { "data-l": "Дата" }, short(r.d)),
+      el("td", { "data-l": "Студия" }, r.s),
+      clientCell(r.p, r.n),
+      el("td", { "data-l": "Тип касания" }, PLAN_TYPES[r.t]),
+      el("td", { "data-l": "Статус" }, tag(PLAN_STATUS[r.view]), small(status(r))),
+      el("td", { "data-l": "Итог", class: "cmt" }, r.o ? tag(PLAN_OUTCOME[r.o]) : "—",
+        small(r.o === "booked" ? `создана ${short(r.b)}` : ""), small(r.c)))))));
+}
+
+function planCard(plan, days) {
+  const rows = planRows(plan, days, state.studio, DATA.today)
+    .sort((a, b) => (b.d < a.d ? -1 : b.d > a.d ? 1 : a.s.localeCompare(b.s)));
+  const isToday = state.period === "today", f = state.planFilter;
+  const groups = [["type", "Тип касания", Object.entries(PLAN_TYPES)],
+    ["status", "Статус", isToday ? [["new", "Новые"], ["missed", "Пропущенные"], ["retry", "Не дозвонились"]]
+                                 : [["call", "Позвонили"], ["msg", "Написали"], ["skip", "Пропуск"]]],
+    ...(isToday ? [] : [["outcome", "Итог", [["booked", "Запись"], ["ans", "Ответ"], ["none", "Нет ответа"]]]])];
+  // Фильтры чужого вида (статусы вчерашнего дня на «Сегодня») молча спрятали бы строки
+  for (const k of Object.keys(f)) {
+    const known = (groups.find(g => g[0] === k) || [0, 0, []])[2].map(([id]) => id);
+    [...f[k]].forEach(id => { if (!known.includes(id)) f[k].delete(id); });
+  }
+  let shown = rows;
+  const card = el("div", { class: "card people" });
+  const search = el("input", { class: "search", type: "search", placeholder: "Телефон, имя, ответ",
+                               value: state.query, "aria-label": "Поиск по таблице" });
+  const chips = el("div", { class: "plan-filters" }), body = el("div", {});
+  card.append(el("div", { class: "card-head" }, el("h2", {}, isToday ? "Кому позвонить или написать сегодня" : "Касания"),
+      dlButton(`план-коммуникаций-${days[0]}${days.length > 1 ? `-${days[days.length - 1]}` : ""}.csv`, () => planTable(shown))),
+    el("p", { class: "cap" }, `${state.studio || allLabel()} · ${periodCaption(days)}`),
+    el("div", { class: "tools" }, chips, search), body);
+  const draw = (limit = PAGE) => {
+    const q = state.query.trim().toLowerCase();
+    const found = q ? rows.filter(r => `${r.p} ${r.n} ${r.c || ""}`.toLowerCase().includes(q)) : rows;
+    chips.textContent = "";
+    groups.forEach(([key, label, items]) => chips.append(el("div", { class: "chips", role: "group", "aria-label": label },
+      items.map(([id, name]) => {
+        // Счётчик — сколько останется с этим фильтром при выбранных в соседних группах
+        const n = found.filter(r => planMatch(r, { ...f, [key]: new Set([id]) })).length;
+        return el("button", { type: "button", "aria-pressed": String(f[key].has(id)),
+          onclick: () => { f[key].has(id) ? f[key].delete(id) : f[key].add(id); draw(); } }, name, el("span", { class: "n" }, String(n)));
+      }))));
+    shown = found.filter(r => planMatch(r, f));
+    body.textContent = "";
+    if (!shown.length) {
+      body.append(el("div", { class: "empty-box" }, emptyPeopleText(rows.length, days[0] < (DATA.lists_from || "") && plan.since < DATA.lists_from,
+        isToday ? "На сегодня никого нет" : days[days.length - 1] < plan.since ? `План ведётся с ${short(plan.since)}` : "За этот период касаний нет")));
+      return;
+    }
+    body.append(planTable(shown.slice(0, limit)));
+    if (shown.length > limit) body.append(el("button", { class: "more", type: "button", onclick: () => draw(limit + PAGE) },
+      `Показать ещё (${shown.length - limit})`));
+  };
+  search.addEventListener("input", () => { state.query = search.value; draw(); });
+  draw();
+  return card;
+}
+
+function viewPlan(root) {
+  const plan = planData(), days = periodDays();
+  const warn = [];
+  if (plan.today !== DATA.today) warn.push(`План сегодня не обновился: последние данные — на ${longDay(plan.today)}.`);
+  else if (!plan.list_ready) warn.push("Список Power BI на сегодня ещё не пришёл — пока видны только переносы с прошлых дней.");
+  const blind = days.filter(d => Object.values(plan.days[d] || {}).some(r => r.unknown));
+  if (blind.length) warn.push(`За ${blind.map(short).join(", ")} нет журнала звонков или переписок — были ли касания, проверить нельзя.`);
+  if (warn.length) root.append(el("div", { class: "note-box" }, warn.join(" ")));
+  root.append(el("div", { class: "tiles" }, planTiles(plan, days)));
+  if (days.length > 1) root.append(planChart(plan, days));
+  root.append(planCard(plan, days), el("div", { class: "note-box" },
+    "Клиенты — из отчёта Power BI «Клиентский сервис»: 3 дня после первого визита, 14 и 90 дней — если визитов от трёх; ",
+    "без будущей записи и без категорий «Не звонить клиенту», «Сотрудник», «Блогер». Студия — та, где был последний визит. ",
+    "Звонки сверяются с Мегафоном, сообщения — с wahelp. Пропущенные остаются в работе до конца недели; кому звонили и не ",
+    "дозвонились — ещё один день. «Запись» — новая запись в любой студии сети в течение 7 дней после касания. ",
+    "Не видно сообщений в Telegram, если у клиента там нет номера, и звонков с личных телефонов."));
+}
+
 // ── Каркас ─────────────────────────────────────────────────────────────────
 // when — раздел есть не у всех: «Личный кабинет» — только когда в данных есть кабинет (у FaceRoom).
 const INSTAGRAM_STORAGE = "metod-cs-instagram-v1";
@@ -3694,6 +3884,7 @@ function viewFunnel(root) {
 const TABS = [
   { id: "calls", label: "Звонки", view: viewCalls },
   { id: "messages", label: "Переписки", view: viewMessages },
+  { id: "plan", label: "План коммуникаций", view: viewPlan, when: () => !!planData() },
   { id: "funnel", label: "Конверсии", view: viewFunnel, when: () => org().id === "metod" },
   { id: "dynamics", label: "Динамика", view: viewDynamics },
   { id: "reviews", label: "Отзывы", view: viewReviews },
@@ -3705,8 +3896,15 @@ const tabsOn = () => TABS.filter(t => !t.when || t.when());
 // Студии раздела: общий список, а в «Личном кабинете» — ещё и города, где работает кабинет.
 const studiosOf = tab => (tab === "lk" && lkData() ? lkStudios() : DATA.studios);
 function setStudio(s) { state.studio = s; save(); render(); window.scrollTo({ top: 0, behavior: "smooth" }); }
+// У «Плана коммуникаций» свой период: им пользуются каждый день, и он открывается на «Сегодня».
+// Период остальных разделов при этом не сбивается.
+function switchTab(id) {
+  if ((id === "plan") !== (state.tab === "plan")) [state.period, state.otherPeriod] = [state.otherPeriod, state.period];
+  state.tab = id;
+}
 function save() {
-  try { localStorage.setItem("fr-cs-view", JSON.stringify({ tab: state.tab, studio: state.studio, period: state.period,
+  try { localStorage.setItem("fr-cs-view", JSON.stringify({ tab: state.tab, studio: state.studio,
+    period: state.tab === "plan" ? state.otherPeriod : state.period,
     reviewsKind: state.reviewsKind, dynSlice: state.dynSlice, funnelMode: state.funnelMode,
     funnelChannel: state.funnelChannel, funnelGroup: state.funnelGroup })); }
   catch (e) { /* не страшно */ }
@@ -3714,9 +3912,9 @@ function save() {
 function restore() {
   try {
     const v = JSON.parse(localStorage.getItem("fr-cs-view") || "{}");
-    if (tabsOn().some(t => t.id === v.tab)) state.tab = v.tab;
-    if (!v.studio || studiosOf(state.tab).includes(v.studio)) state.studio = v.studio || "";
     if (PERIODS.some(p => p.id === v.period) || dataMonths().includes(monthOf(v.period))) state.period = v.period;
+    if (tabsOn().some(t => t.id === v.tab)) switchTab(v.tab);
+    if (!v.studio || studiosOf(state.tab).includes(v.studio)) state.studio = v.studio || "";
     if (v.reviewsKind === "chat" || v.reviewsKind === "public" || v.reviewsKind === "all"
         || (v.reviewsKind === "lk" && lkData())) state.reviewsKind = v.reviewsKind;
     for (const [ch] of DYN_CH) {
@@ -3739,7 +3937,7 @@ function renderFilters() {
   sel.addEventListener("change", () => setStudio(sel.value));
   if (DATA.studios.length > 1) f.append(sel);    // у клиники одна «студия» — выбирать нечего
   f.append(el("div", { class: "seg", role: "group", "aria-label": "Период" },
-    PERIODS.map(p => el("button", { type: "button", "aria-pressed": String(p.id === state.period && !(state.tab === "funnel" && funnelRange)),
+    periodsOf(state.tab).map(p => el("button", { type: "button", "aria-pressed": String(p.id === state.period && !(state.tab === "funnel" && funnelRange)),
       onclick: () => { state.period = p.id; if (state.tab === "funnel") funnelRange = null; save(); render(); } }, p.label))));
   // Отдельным списком, а не шестой кнопкой: на телефоне ряд периодов листается
   // вбок, и кнопка в его конце пряталась бы за краем экрана.
@@ -3756,7 +3954,7 @@ function renderTabs() {
   t.textContent = "";
   tabsOn().forEach(tab => t.append(el("button", { class: "tab", role: "tab", type: "button",
     "aria-selected": String(tab.id === state.tab),
-    onclick: () => { state.tab = tab.id; save(); render(); } }, tab.label)));
+    onclick: () => { switchTab(tab.id); save(); render(); } }, tab.label)));
 }
 
 function renderContent() {
@@ -3768,7 +3966,7 @@ function renderContent() {
 }
 
 function render() {
-  if (!tabsOn().some(t => t.id === state.tab)) state.tab = tabsOn()[0].id;   // раздела нет в этих данных
+  if (!tabsOn().some(t => t.id === state.tab)) switchTab(tabsOn()[0].id);   // раздела нет в этих данных
   // Студия города выбрана в «Личном кабинете», а раздел уже другой — там её нет
   if (state.studio && !studiosOf(state.tab).includes(state.studio)) { state.studio = ""; save(); }
   renderTabs(); renderFilters(); renderContent();

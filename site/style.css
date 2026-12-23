@@ -318,6 +318,8 @@ tr.total td { font-weight: 700; }
 .chips button[aria-pressed="true"] { background: var(--accent-soft); border-color: transparent; color: var(--accent-ink); font-weight: 700; }
 .chips .n { margin-left: 6px; color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
 .people .search { max-width: 260px; }
+.plan-filters { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+.plan-sub { margin-top: 3px; font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere; }
 table.ppl td { vertical-align: top; text-align: left; }
 table.ppl th { text-align: left; }
 table.ppl td.who { font-weight: 600; }
