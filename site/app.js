@@ -3068,7 +3068,7 @@ function viewDynamics(root) {
 // b — день записи, c — что ответил, w — почему в работе сегодня.
 // DATA.plan.days — цифры по студиям за все дни: списки людей хранятся только за последние месяцы.
 const planData = () => (DATA && DATA.plan) || null;
-const PLAN_TYPES = { "3d": "3 д после 1 визита", "14d": "14 д, 3+ визита", "90d": "90 д, 3+ визита" };
+const PLAN_TYPES = { primary: "Первичный", "3d": "3 д после 1 визита", "14d": "14 д, 3+ визита", "90d": "90 д, 3+ визита" };
 const PLAN_STATUS = { work: ["в работу", "t-unbooked"], call: ["позвонили", "t-primary"], na: ["позвонили", "t-issue"],
                       msg: ["написали", "t-primary"], skip: ["пропуск", "t-bad"], unknown: ["нет данных", "t-issue"] };
 const PLAN_OUTCOME = { booked: ["запись", "t-primary"], ans: ["ответ", "t-unbooked"], none: ["нет ответа", "t-issue"] };
@@ -3233,7 +3233,25 @@ function viewPlan(root) {
   else if (!plan.list_ready) warn.push("Список Power BI на сегодня ещё не пришёл — пока видны только переносы с прошлых дней.");
   const blind = days.filter(d => Object.values(plan.days[d] || {}).some(r => r.unknown));
   if (blind.length) warn.push(`За ${blind.map(short).join(", ")} нет журнала звонков или переписок — были ли касания, проверить нельзя.`);
+  if (state.period === "today" && plan.primary_warnings?.length)
+    warn.push("Список первичных неполный. Не удалось проверить " + plan.primary_warnings.map(x =>
+      ({calls:"звонки", messages:"переписки", history:"историю записей"})[x] || "источники").join(", ") + ".");
+  if (days[0] < plan.since && state.period !== "today") warn.push("План ведётся с " + longDay(plan.since) + ".");
   if (warn.length) root.append(el("div", { class: "note-box" }, warn.join(" ")));
+  // Старые месяцы могут содержать только итоги без персональных строк.
+  const available = plan.rows.filter(r => r.d >= days[0] && r.d <= days.at(-1)).length;
+  if (typeof mountCommunicationPlan === "function" && available === planTotals(plan, days, "").plan) {
+    const host = el("div", {});
+    root.append(host);
+    try {
+      mountCommunicationPlan(host, plan, days, prevDays(days), DATA.today, state.studio,
+        DATA.studios, state.period, setStudio);
+      return;
+    } catch (error) {
+      host.remove();
+      console.warn("План показан в прежнем виде", error.name);
+    }
+  }
   root.append(el("div", { class: "tiles" }, planTiles(plan, days)));
   if (days.length > 1) root.append(planChart(plan, days));
   root.append(planCard(plan, days), el("div", { class: "note-box" },
