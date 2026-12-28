@@ -476,6 +476,10 @@ table.ppl .stars { white-space: nowrap; }
 .lk-stats strong { color:var(--ink); font-size:24px; }
 .lk-stats small { margin-left:6px; font-size:12px; }
 .lk-stats>div:nth-child(5) { grid-column:1/-1; border-top:1px solid var(--line); padding-top:8px; }
+/* клиника: показателей шесть — последние два рядом, под чертой */
+.clk-stats>div:nth-child(5) { grid-column:auto; }
+.clk-stats>div:nth-child(6) { border-top:1px solid var(--line); padding-top:8px; }
+.clk-stats + .cap { margin:12px 0 0; }
 .lk-bar { display:grid; grid-template-columns:minmax(95px,1.3fr) 1fr 40px 42px; align-items:center; gap:6px; margin:10px 0; font-size:12px; }
 .lk-bar span,.lk-bar i { display:block; height:8px; border-radius:8px; background:var(--line); }
 .lk-bar i { background:var(--calls); }

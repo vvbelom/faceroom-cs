@@ -2139,13 +2139,13 @@ function lkBarCell(n, max, label) {
 }
 
 // Раскрывающийся блок раздела (по умолчанию свёрнут; заказчица, 01.12: «ниже разворачивающиеся дашборды»)
-function lkFold(id, title, sub, build) {
+function lkFold(id, title, sub, build, help) {
   const body = el("div", { class: "fold-body" });
   const box = el("details", { class: "fold", ontoggle: () => {
     state.lkOpen = { ...(state.lkOpen || {}), [id]: box.open };
     if (box.open && !body.childElementCount) withCharts(() => build(body));
   } }, el("summary", {}, el("span", {}, el("b", {}, title,
-    lkInfo(title,id==="regs"?"Графики и активность — за выбранный период. Состав пользователей — на последнюю дату отчёта.":"Графики и таблицы учитывают выбранный период. Распределение по студиям показывает все заполненные карточки за всё время.")),
+    lkInfo(title,help||id==="regs"?help||"Графики и активность — за выбранный период. Состав пользователей — на последнюю дату отчёта.":"Графики и таблицы учитывают выбранный период. Распределение по студиям показывает все заполненные карточки за всё время.")),
     sub ? el("span", { class: "fold-sub" }, sub) : null)), body);
   if ((state.lkOpen || {})[id]) { box.open = true; build(body); }
   return box;
@@ -2935,6 +2935,361 @@ function viewLk(root) {
     "По экспертам — сотрудник записи, только эксперты по лицу: эксперты по телу карточки не заполняют; клиент, который был у двух сотрудников, засчитан каждому. " +
     "«Пользователи кабинета» — все зарегистрированные за всё время по последний день данных, по студии последнего визита; «Активные» — кто заходил " +
     "в кабинет за период (каждый зарегистрированный хотя бы раз заходил). Оценки визитов из кабинета — в разделе «Отзывы»."));
+}
+
+// ── Раздел «Личный кабинет» клиники ────────────────────────────────────────
+// Евгения, холст 28.12.2026: «Сделать в сервисе качества вкладку про ЛК аналитику как у ФР». Сводка, графики и блоки —
+// как в «Личном кабинете» FaceRoom, но сам кабинет другой: его пациенту заводит врач, а вместо карточки рекомендаций
+// врач после приёма заполняет обязательные пункты (дата рождения, жалобы, план лечения, фото, домашний уход…) — те же,
+// что каждый вечер проверяет бот. Данные — DATA.clinic_lk (кабинет клиники, lk/api/stats.php): пациенты — номерами,
+// без имён; показатели за любой период считаются здесь. Имена — только в списке «кому дозаполнить» (todo).
+// ── ЛК клиники, расчёт: начало ──
+const clk = () => (DATA && DATA.clinic_lk) || null;
+// Приёмы за период: разные пациенты; у кого кабинет уже был до первого приёма периода (had), кому завели — не позже
+// следующего дня после последнего приёма (joined); у кого он заполнен полностью сейчас (full) и чего не хватает (miss).
+function clkStats(days, doc = 0) {
+  const d = clk();
+  if (!d || !d.visits || !days.length || days.at(-1) < d.from) return null;
+  const from = days[0], to = days.at(-1), people = new Map();
+  for (const [day, client, patient, doctor] of d.visits) {
+    if (day < from || day > to || (doc && doctor !== doc)) continue;
+    const x = people.get(client) || { patient, first: day, last: day };
+    if (day < x.first) x.first = day;
+    if (day > x.last) x.last = day;
+    people.set(client, x);
+  }
+  const r = { visits: people.size, had: 0, joined: 0, full: 0, miss: d.fill_labels.map(() => 0) };
+  for (const x of people.values()) {
+    const p = x.patient >= 0 ? d.patients[x.patient] : null;
+    if (!p || p.c > addDays(x.last, 1)) continue;
+    if (p.c < x.first) r.had++; else r.joined++;
+    if (p.m && !p.m.length) r.full++;
+    for (const i of p.m || []) r.miss[i]++;
+  }
+  r.account = r.had + r.joined;
+  r.eligible = r.visits - r.had;
+  return r;
+}
+const clkEntered = (p, day) => p.e === 2 || !!(p.f && p.f <= day);          // Telegram подключают только при входе
+function clkAccounts(day) {
+  const d = clk();
+  return day < d.from ? null : d.patients.filter(p => p.c <= day).length;
+}
+function clkNew(days) {
+  const d = clk();
+  return !days.length || days.at(-1) < d.from ? null : d.patients.filter(p => p.c >= days[0] && p.c <= days.at(-1)).length;
+}
+// Кто и что делал в кабинете за период. returned — заходил в другой день после первого входа; back7/back30 — из впервые
+// вошедших за период, за кем уже можно наблюдать столько дней, — вернулись.
+function clkUse(days) {
+  const d = clk();
+  if (!days.length || days.at(-1) < d.from) return null;
+  const from = days[0], to = days.at(-1), people = new Map(), all = clkActiveDays(d);
+  for (const day of days) for (const [p, ...list] of d.activity[day] || []) {
+    const x = people.get(p) || { days: 0, returned: false, events: new Set() };
+    x.days++;
+    if (d.patients[p].f < day) x.returned = true;
+    list.forEach(e => x.events.add(d.events[e]));
+    people.set(p, x);
+  }
+  const r = { active: people.size, days: 0, returned: 0, first: 0, events: {}, eligible7: 0, back7: 0, eligible30: 0, back30: 0 };
+  for (const x of people.values()) {
+    r.days += x.days;
+    if (x.returned) r.returned++;
+    x.events.forEach(e => { r.events[e] = (r.events[e] || 0) + 1; });
+  }
+  d.patients.forEach((p, i) => {
+    if (!p.f || p.f < from || p.f > to) return;
+    r.first++;
+    for (const n of [7, 30]) {
+      if (addDays(p.f, n) > d.to) continue;
+      r["eligible" + n]++;
+      if ((all.get(i) || []).some(day => day > p.f && day <= addDays(p.f, n))) r["back" + n]++;
+    }
+  });
+  return r;
+}
+function clkActiveDays(d) {
+  const out = new Map();
+  for (const [day, rows] of Object.entries(d.activity)) for (const [p] of rows) {
+    if (!out.has(p)) out.set(p, []);
+    out.get(p).push(day);
+  }
+  return out;
+}
+// Замечания «не заполнено»: сколько висело на конец дня, сколько закрыли и нашли за период. До первой проверки — null.
+const clkFillSince = () => { const d = clk().issues.map(x => x[0]); return d.length ? d.reduce((a, b) => (a < b ? a : b)) : null; };
+function clkOpenIssues(day) {
+  const since = clkFillSince();
+  return !since || day < since ? null : clk().issues.filter(([o, c]) => o <= day && (!c || c > day)).length;
+}
+function clkIssues(days) {
+  const since = clkFillSince();
+  if (!since || !days.length || days.at(-1) < since) return null;
+  const inside = day => day && day >= days[0] && day <= days.at(-1);
+  return { closed: clk().issues.filter(([, c, , done]) => done && inside(c)).length, opened: clk().issues.filter(([o]) => inside(o)).length };
+}
+// ── ЛК клиники, расчёт: конец ──
+
+const CLK_VIEWS = { "view:care": "Домашний уход", "view:nutrition": "Нутритивная поддержка", "view:tests": "Анализы",
+  "view:hair": "Вкладка «Волосы»", "view:body": "Вкладка «Тело»", "view:visits": "Завершённые визиты", "view:program": "Моя программа",
+  "view:photos": "Фото", "view:privileges": "Привилегии", "view:profile": "Мой профиль" };
+const CLK_CLICKS = { "click:book": "Онлайн-запись", "send:question": "Задали вопрос врачу", "click:chat": "Написать в клинику",
+  "click:order": "Заказать средство", "click:more": "Подробнее о процедуре", "send:photo": "Загрузили фото", "send:test": "Загрузили анализ",
+  "click:massage": "Массаж в Face Room", "click:review": "Оставить отзыв", "click:doctor": "Страница врача" };
+const clkDoctor = id => clk().doctors[id] || "Врач не определён";
+const clkJoinHelp = "Конверсия — кому завели кабинет среди тех, у кого до первого приёма периода его не было: в день приёма или на следующий.";
+const clkVisitHelp = "Считаем разных пациентов на приёмах у врачей, у которых есть кабинет врача (записи YClients: приём прошёл, пациент не отмечен как «не пришёл»). Приёмы косметологов-эстетистов и записи на администраторов не входят.";
+const clkFillHelp = "Обязательные пункты — те же, что каждый вечер проверяет бот: дата рождения, жалобы, план лечения и консультация в нём, дата следующей процедуры, «Что для вас важно сейчас», фото с последнего приёма, домашний уход. Заполнен полностью — нет ни одного пропуска на дату обновления.";
+const clkNum = n => (n == null ? "—" : n.toLocaleString("ru-RU"));
+
+function clkBlock(title, help, items) {
+  items.forEach((item, i) => {
+    const value = item.querySelector(".val"), line = el("div", { class: "lk-value-line" });
+    value.replaceWith(line);
+    line.append(value, el("span", { class: i ? "lk-period" : "lk-period lk-total" }, i ? "За период" : "Всего"));
+  });
+  return el("section", { class: "card" }, el("h2", {}, title, lkInfo(title, help)), el("div", { class: "lk-metrics" }, items));
+}
+
+function clkOverview(d, days) {
+  const partial = isMonthly(state.period) ? days.at(-1) !== lastOfMonth(days[0].slice(0, 7)) : state.period !== "1d" && days.length < 7;
+  const before = partial ? prevDays(days).slice(0, days.length) : prevDays(days);
+  const now = clkStats(days), prev = before.length ? clkStats(before) : null, label = "к " + periodCaption(before);
+  const at = "На " + longDay(d.to), all = d.patients.filter(p => p.c <= d.to);
+  const entered = all.filter(p => clkEntered(p, d.to)).length;
+  const seen = all.filter(p => p.m), full = seen.filter(p => !p.m.length).length;
+  const issues = clkIssues(days), issuesBefore = clkIssues(before), since = clkFillSince();
+  const nodata = !d.visits ? "YClients не ответил при сборке" : "Нет данных";
+  const rate = (r, a, b) => (r ? pct(r[a], r[b]) : null);
+  const ratio = (title, a, b, sub, empty) => tile({ label: title, value: fmtPct(rate(now, a, b)),
+    sub: !now ? nodata : now[b] ? sub(clkNum(now[a]), clkNum(now[b])) : empty,
+    delta: { now: rate(now, a, b), before: rate(prev, a, b), unit: "pp", better: "up", label } });
+  return el("div", { class: "lk-overview" },
+    el("p", { class: "cap" }, `${org().name} · ${periodCaption(days)}`, now ? ` · Пациентов на приёмах врачей: ${clkNum(now.visits)}` : ` · ${nodata}`),
+    el("div", { class: "grid2" },
+      clkBlock("Личный кабинет", "Кабинет пациенту заводит врач. Входили — подключили Telegram или хотя бы раз зашли в кабинет; входы по паролю кабинет записывает с " +
+        short(d.activity_since) + ". Охват — доля пациентов периода, у которых кабинет есть. " + clkJoinHelp + " " + clkVisitHelp, [
+        tile({ label: "Кабинеты пациентов", value: clkNum(all.length), sub: `${at} · входили ${clkNum(entered)} (${fmtPct(pct(entered, all.length))})` }),
+        tile({ label: "Новые кабинеты", value: clkNum(clkNew(days)), sub: periodCaption(days),
+               delta: { now: clkNew(days), before: before.length ? clkNew(before) : null, unit: "pct", better: "up", label } }),
+        ratio("Охват ЛК", "account", "visits", (a, b) => `${a} из ${b} пациентов на приёмах`, "Приёмов не было"),
+        ratio("Конверсия в кабинет", "joined", "eligible", (a, b) => `Без ЛК пришли ${b}, завели ${a}`, "У всех кабинет уже был")]),
+      clkBlock("Заполнение кабинетов", clkFillHelp + " Охват — среди всех пациентов периода, выполнение — среди тех, у кого кабинет есть. Дозаполнили — закрытые замечания вечерней проверки" +
+        (since ? `, она идёт с ${short(since)}.` : "."), [
+        tile({ label: "Заполнены полностью", value: clkNum(full), sub: `${at} · из ${clkNum(seen.length)} кабинетов после приёма (${fmtPct(pct(full, seen.length))})` }),
+        tile({ label: "Дозаполнили кабинетов", value: clkNum(issues && issues.closed), sub: issues ? `Новых замечаний: ${issues.opened}` : since ? `Проверка идёт с ${short(since)}` : "Проверок ещё не было",
+               delta: { now: issues ? issues.closed : null, before: issuesBefore && before[0] >= since ? issuesBefore.closed : null, unit: "pct", better: "up", label } }),
+        ratio("Охват заполнением", "full", "visits", (a, b) => `${a} из ${b} пациентов на приёмах`, "Приёмов не было"),
+        ratio("Выполнение по заполнению", "full", "account", (a, b) => `Кабинет есть у ${b}, заполнен полностью у ${a}`, "Кабинетов нет")])));
+}
+
+// Графики блока: слева — количество (переключатель показателей), справа — доли; ещё один — отдельной карточкой (extra).
+// По дням или неделям и пунктиром прошлый период, как у FaceRoom.
+function clkDynamics(body, days, { title, help, modes, right, extra }) {
+  let weekly = days.length > 14, compare = false, mode = 0, slots = [];
+  const controls = el("div", { class: "lk-tools" }), plots = el("div", { class: "grid2" }), more = extra ? el("section", { class: "card" }) : null;
+  const prev = prevDays(days).slice(0, days.length);
+  function draw() {
+    charts = charts.filter(f => !slots.includes(f));
+    const start = charts.length, size = weekly ? 7 : 1, steps = [], prior = [];
+    for (let i = 0; i < days.length; i += size) {
+      const step = days.slice(i, i + size), early = prev.slice(i, i + step.length);
+      steps.push(step);
+      prior.push(early.length === step.length ? early : []);
+    }
+    const redraw = () => { draw(); slots.forEach(f => f()); };
+    const graph = (fields, percent) => {
+      const fmt = percent ? fmtPct : clkNum;
+      if (steps.length === 1) return el("div", { class: "lk-day" }, fields.map(f => el("div", {}, f.name, el("b", {}, fmt(f.value(days))),
+        f.detail ? el("small", {}, f.detail(days) || "") : null, el("small", {}, ` ${periodCaption(prev)} · ${fmt(f.value(prev))}`))));
+      const line = (f, ranges, dash) => ({ name: f.name + (dash ? " · ранее" : ""), color: f.color, dash, fill: !percent && !dash,
+        values: ranges.map(ds => (ds.length ? f.value(ds) : null)), detail: f.detail ? ranges.map(ds => (ds.length ? f.detail(ds) : null)) : null });
+      return chart({ kind: "line", height: 172, aria: fields.map(f => f.name).join(", "), labels: steps.map(ds => short(ds[0])),
+        tipTitle: i => periodCaption(steps[i]) + (compare && prior[i].length ? " / " + periodCaption(prior[i]) : ""),
+        yMax: percent ? 100 : undefined, integer: !percent, fmt,
+        series: fields.flatMap(f => (compare ? [line(f, steps, false), line(f, prior, true)] : [line(f, steps, false)])) });
+    };
+    controls.replaceChildren(el("h2", {}, title + (steps.length === 1 ? "" : weekly ? " по неделям" : " по дням"), lkInfo(title, help)));
+    if (steps.length > 1) {
+      controls.append(el("label", {}, el("input", { type: "checkbox", checked: compare, onchange: e => { compare = e.target.checked; redraw(); } }), " Сравнить с ", periodCaption(prev)));
+      if (days.length > 7) controls.append(lkChoice(["По дням", "По неделям"], +weekly, i => { weekly = !!i; redraw(); }));
+    }
+    plots.replaceChildren(
+      el("section", { class: "card" }, el("div", { class: "lk-tools" }, lkChoice(modes.map(m => m.name), mode, i => { mode = i; redraw(); }), lkInfo(modes[mode].name, modes[mode].help)),
+        graph([modes[mode]], false)),
+      lkPanel(right.title, right.help, graph(right.fields, true)));
+    if (more) more.replaceChildren(el("h2", {}, extra.name, lkInfo(extra.name, extra.help)), graph([extra], false));
+    slots = charts.slice(start);
+  }
+  body.append(controls, plots);
+  draw();
+  return more;
+}
+
+function clkUsage(body, d, days, graph) {
+  const r = clkUse(days), base = clkAccounts(days.at(-1));
+  const stat = (title, value, sub, help) => el("div", {}, el("strong", {}, value), el("small", {}, sub), el("div", {}, title, lkInfo(title, help)));
+  const stats = [];
+  if (r) {
+    stats.push(stat("Активные за период", fmtPct(pct(r.active, base)), `${r.active} из ${base}`, "Пациенты, которые хотя бы раз зашли в кабинет за период. Доля — от всех кабинетов на конец периода."),
+      stat("Вошли впервые", clkNum(r.first), "", "Первый вход пациента пришёлся на выбранный период."),
+      stat("Вернулись в другой день", clkNum(r.returned), "", "Заходили в выбранные даты хотя бы в один день после дня первого входа."));
+    if (days.length > 1) stats.push(stat("Дней на пациента", r.active ? ruNum(r.days / r.active) : "—", "", "Сколько разных дней в среднем заходил один активный пациент."));
+    for (const n of [7, 30]) {
+      const e = r["eligible" + n];
+      stats.push(stat(`Возврат за ${n} дней`, fmtPct(pct(r["back" + n], e)), e ? `${r["back" + n]} из ${e}` : r.first ? "Ещё рано считать" : "Новых входов не было",
+        `Из впервые вошедших в выбранные даты берём тех, за кем уже можно наблюдать ${n} дней, и считаем вернувшихся с 1-го по ${n}-й день.`));
+    }
+  }
+  const since = d.activity_since;
+  const early = days[0] < since;
+  body.append(el("h2", { class: "lk-heading" }, "Активность и возвращаемость"), el("div", { class: "grid2" },
+    el("div", { class: "card" }, el("div", { class: "lk-stats clk-stats" }, stats),
+      early ? el("p", { class: "cap" }, `До ${short(since)} кабинет записывал только входы по коду из Telegram, вопросы врачу и загрузки: по паролю пациенты тоже заходили, но здесь их не видно.`) : null),
+    graph));
+  const active = r ? r.active : 0;
+  const bars = (title, names, help) => {
+    const rows = Object.entries(names).map(([k, name]) => [name, (r && r.events[k]) || 0]).filter(x => x[1]).sort((a, b) => b[1] - a[1]);
+    return lkPanel(title, help, rows.length ? rows.map(([name, v]) => el("div", { class: "lk-bar" }, name, el("span", {}, el("i", { style: `width:${pct(v, active)}%` })), String(v), el("b", {}, fmtPct(pct(v, active)))))
+      : el("p", { class: "cap" }, days.at(-1) < since ? `За эти дни данных нет: кабинет записывает разделы и кнопки с ${short(since)}.` : "За этот период пока ничего."));
+  };
+  body.append(lkDetail("Что пациенты делают в ЛК", `Каждая строка — доля активных пациентов за период, один человек может быть в нескольких строках. Разделы и кнопки кабинет записывает с ${short(since)}.`,
+    el("div", { class: "grid2" },
+      bars("Что смотрят", CLK_VIEWS, "Открытия разделов. «Лицо» с планом и визитами открывается первым у всех, поэтому его здесь нет."),
+      bars("Что делают", CLK_CLICKS, "Нажатия кнопок. Они не подтверждают, что пациент довёл запись или заказ до конца."))));
+}
+
+function clkComposition(body, d) {
+  const all = d.patients.filter(p => p.c <= d.to), palette = ["#337bda", "#9166d5", "#48a8bc", "#7eb4f3", "#5b59ac", "#65baa6", "#c285a9", "#879abb"];
+  const pie = el("div");
+  const compose = byLogin => {
+    let rows;
+    if (byLogin) {
+      const tg = all.filter(p => p.e === 2).length, pass = all.filter(p => p.e !== 2 && clkEntered(p, d.to)).length;
+      rows = [["Входят, Telegram подключён", tg, palette[0]], ["Входят по паролю", pass, palette[2]], ["Ещё не входили", all.length - tg - pass, "#94a8be"]];
+    } else {
+      const n = new Map();
+      all.forEach(p => n.set(p.d, (n.get(p.d) || 0) + 1));
+      rows = [...n].sort((a, b) => b[1] - a[1]).map(([id, v], i) => [clkDoctor(id), v, palette[i % palette.length]]);
+    }
+    pie.replaceChildren(lkChoice(["По врачам", "По входу"], +byLogin, i => compose(!!i)), lkDonut(all.length, clkNum(all.length), "всего", rows));
+  };
+  compose(false);
+  const seen = all.filter(p => p.m), full = seen.filter(p => !p.m.length).length, few = seen.filter(p => p.m.length > 0 && p.m.length < 3).length;
+  const todo = d.todo.length;
+  body.append(el("div", { class: "lk-tools" }, el("h2", { class: "lk-heading" }, "Кабинеты пациентов · на " + short(d.to))),
+    el("div", { class: "grid2" },
+      lkPanel("Кабинеты пациентов", `По ведущему врачу или по тому, входил ли пациент. Входы по паролю кабинет записывает с ${short(d.activity_since)}: кто раньше заходил только по паролю, пока числится среди «ещё не входили».`, pie),
+      lkPanel("Заполнение кабинетов", clkFillHelp,
+        lkDonut(all.length, fmtPct(pct(full, seen.length)), "заполнены", [["Заполнены полностью", full, "var(--lk-purple)"], ["Не хватает 1–2 пунктов", few, "#c9b3ef"],
+          ["Не хватает 3 и больше", seen.length - full - few, "#94a8be"], ["Приёма ещё не было", all.length - seen.length, "var(--line)"]]),
+        todo ? el("button", { type: "button", class: "lk-list", onclick: () => clkTodo(0) }, `Кому дозаполнить · ${todo} →`) : null)));
+}
+
+function clkDoctorRows(days) {
+  const d = clk(), ids = new Set((d.visits || []).filter(v => v[0] >= days[0] && v[0] <= days.at(-1)).map(v => v[3]));
+  return [...ids].map(id => ({ id, name: clkDoctor(id), ...clkStats(days, id) })).filter(r => r.visits).sort((a, b) => b.visits - a.visits || a.name.localeCompare(b.name, "ru"));
+}
+function clkDoctorTable(days) {
+  const rows = clkDoctorRows(days), total = clkStats(days);
+  if (!rows.length) return null;
+  const head = ["Врач", "Пришли", "Уже с ЛК", "Без ЛК", "Завели кабинет", "Конверсия", "Охват"];
+  const line = (r, cls) => el("tr", { class: cls }, [r.name, r.visits, r.had, r.eligible, r.joined, fmtPct(pct(r.joined, r.eligible)), fmtPct(pct(r.account, r.visits))]
+    .map((v, i) => el("td", { "data-l": head[i] }, v)));
+  const tbl = table(head, [...rows.map(r => line(r, "")), line({ name: "Вся клиника", ...total }, "total")]);
+  return lkDetail("Показатели по врачам", "Врач приёма, а не ведущий. Пациент, который был у двух врачей, засчитан каждому, в итоге — один раз. " + clkJoinHelp,
+    dlButton("кабинеты-по-врачам.csv", () => tbl), tbl);
+}
+
+// Кому дозаполнить: открытые замечания вечерней проверки (doc — id врача, 0 — все)
+function clkTodo(doc) {
+  const d = clk(), base = d.todo.filter(x => !doc || x.d === doc).sort((a, b) => b.age - a.age || a.name.localeCompare(b.name, "ru"));
+  const title = doc ? `${clkDoctor(doc)} · кому дозаполнить` : "Кому дозаполнить";
+  const dialog = el("dialog", { class: "lk-clients", "aria-label": title });
+  const query = el("input", { type: "search", placeholder: "Имя пациента", "aria-label": "Имя пациента" });
+  const head = ["Пациент", ...(doc ? [] : ["Врач"]), "Приём", "Не заполнено", "Висит"], out = el("div", { class: "lk-results" }), foot = el("div"), note = el("p", { class: "cap" });
+  let page = 0;
+  const cells = x => [x.name, ...(doc ? [] : [clkDoctor(x.d)]), x.visit.split("-").reverse().join("."), x.items.join(", "), x.age ? `${x.age} дн.` : "сегодня"];
+  const draw = () => {
+    const term = query.value.trim().toLowerCase(), rows = base.filter(x => x.name.toLowerCase().includes(term));
+    note.textContent = `Пациентов ${rows.length} · на ${short(d.to)}`;
+    out.replaceChildren(table(head, rows.slice(page * 10, page * 10 + 10).map(x => el("tr", {}, cells(x).map((v, i) => el("td", { "data-l": head[i] }, v))))));
+    foot.replaceChildren(lkPager(rows.length, page, p => { page = p; draw(); }));
+  };
+  query.oninput = () => { page = 0; draw(); };
+  dialog.append(el("button", { class: "lk-close", type: "button", "aria-label": "Закрыть", onclick: () => dialog.close() }, "×"),
+    el("h2", {}, title, lkInfo(title, "Открытые замечания вечерней проверки на дату обновления страницы. Свежий список — в кабинете врача («Заполнение кабинетов») и в админке («Заполнение»).")),
+    note, el("div", { class: "lk-search" }, query, dlButton("кому-дозаполнить.csv", () => table(head, base.map(x => el("tr", {}, cells(x).map(v => el("td", {}, v))))))), out, foot);
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  draw();
+  dialog.showModal();
+}
+
+function clkFilling(body, d, days) {
+  body.classList.add("lk-dashboard", "rec-dashboard");
+  const since = clkFillSince(), share = (a, b) => ds => { const r = clkStats(ds); return r ? pct(r[a], r[b]) : null; };
+  const detail = (a, b) => ds => { const r = clkStats(ds); return r && r[b] ? `${r[a]} из ${r[b]}` : null; };
+  clkDynamics(body, days, { title: "Динамика заполнения", help: "Каждая точка — день или семь дней с начала периода. Пунктир — предыдущий период.",
+    modes: [
+      { name: "Не заполнено", color: "--bad", value: ds => clkOpenIssues(ds.at(-1)), help: `Сколько замечаний вечерней проверки висело на конец дня или недели${since ? ` — с ${short(since)}, когда проверка началась` : ""}.` },
+      { name: "Дозаполнили", color: "--lk-purple", value: ds => { const r = clkIssues(ds); return r && r.closed; }, help: "Сколько замечаний врачи закрыли — кабинет заполнен полностью." }],
+    right: { title: "Охват и выполнение", help: "По дате приёма, состояние кабинетов — на дату обновления: дозаполнили позже — точка вырастет. Охват — среди всех пациентов на приёмах, выполнение — у кого кабинет есть. " + clkFillHelp,
+      fields: [{ name: "Охват", color: "--calls", value: share("full", "visits"), detail: detail("full", "visits") },
+               { name: "Выполнение", color: "--lk-purple", value: share("full", "account"), detail: detail("full", "account") }] } });
+  const now = clkStats(days);
+  if (!now || !now.visits) { body.append(el("p", { class: "cap" }, d.visits ? "За этот период приёмов нет." : "Приёмы из YClients при сборке не загрузились — таблицы появятся со следующим обновлением.")); return; }
+  const miss = now.miss.map((n, i) => [d.fill_labels[i], n]).filter(x => x[1]).sort((a, b) => b[1] - a[1]);
+  body.append(lkPanel("Чего не хватает чаще всего", "Пациенты периода, у кого кабинет есть, а пункт не заполнен на дату обновления.",
+    miss.length ? miss.map(([name, n]) => el("div", { class: "lk-bar" }, name[0].toUpperCase() + name.slice(1), el("span", {}, el("i", { style: `width:${pct(n, now.account)}%` })), String(n), el("b", {}, fmtPct(pct(n, now.account)))))
+      : el("p", { class: "cap" }, "У всех пациентов периода заполнено всё.")));
+  const todoOf = id => d.todo.filter(x => x.d === id).length;
+  const rows = clkDoctorRows(days), head = ["Врач", "Пациенты", "Кабинет есть", "Заполнены", "Не заполнены", "Выполнение", "К работе"];
+  // врачи без приёмов в периоде, но с открытыми замечаниями — тоже: работа у них осталась
+  for (const id of new Set(d.todo.map(x => x.d))) if (!rows.some(r => r.id === id)) rows.push({ id, name: clkDoctor(id), visits: 0, account: 0, full: 0 });
+  const line = (r, cls) => {
+    const n = cls ? d.todo.length : todoOf(r.id), rate = pct(r.full, r.account), open = n ? () => clkTodo(cls ? 0 : r.id) : null;
+    return el("tr", { class: cls || (open ? "click" : ""), onclick: open }, [r.name, r.visits, r.account, r.full, r.account - r.full,
+      rate == null ? "—" : [el("span", { class: "rec-meter" }, el("i", { style: `width:${rate}%` })), fmtPct(rate)],
+      n ? el("b", { class: "rec-live" }, `${n} ›`) : "0"].map((v, i) => el("td", { "data-l": head[i] }, v)));
+  };
+  const tbl = table(head, [...rows.map(r => line(r, "")), line({ name: "Вся клиника", ...now }, "total")]);
+  const box = lkDetail("По врачам", "Врач приёма. Заполнены — кабинеты без единого пропуска на дату обновления. К работе — открытые замечания вечерней проверки по приёмам этого врача за всё время, не только за период: нажмите, чтобы увидеть пациентов.",
+    el("div", { class: "lk-search rec-controls" }, el("span", { class: "cap" }, "Нажмите на врача — кому дозаполнить"), dlButton("заполнение-по-врачам.csv", () => tbl)), el("div", { class: "rec-rows" }, tbl));
+  box.classList.add("rec-detail");
+  box.open = true;
+  body.append(box);
+}
+
+function viewClinicLk(root) {
+  const d = clk(), days = periodDays();
+  root.append(clkOverview(d, days));
+  if (days.at(-1) < d.from) {
+    root.append(el("div", { class: "empty-box" }, `Личный кабинет клиники работает с сентября 2026 — данные есть с ${short(d.from)}.`));
+    return;
+  }
+  const share = (a, b) => ds => { const r = clkStats(ds); return r ? pct(r[a], r[b]) : null; };
+  const detail = (a, b) => ds => { const r = clkStats(ds); return r && r[b] ? `${r[a]} из ${r[b]}` : null; };
+  root.append(lkFold("regs", "Личный кабинет", "кабинеты, активность пациентов и показатели по врачам", body => {
+    body.classList.add("lk-dashboard");
+    const graph = clkDynamics(body, days, { title: "Динамика ЛК", help: "Каждая точка — день или семь дней с начала периода. Пунктир — предыдущий период.",
+      modes: [
+        { name: "Новые кабинеты", color: "--calls", value: clkNew, help: "Сколько кабинетов завели — по дате, когда врач создал карточку пациента." },
+        { name: "Всего кабинетов", color: "--calls", value: ds => clkAccounts(ds.at(-1)), help: "Все действующие кабинеты на конец дня или недели. Отключённые не входят." }],
+      right: { title: "Охват и конверсия", help: "Охват — доля пациентов на приёмах, у которых кабинет есть. " + clkJoinHelp + " " + clkVisitHelp,
+        fields: [{ name: "Охват ЛК", color: "--calls", value: share("account", "visits"), detail: detail("account", "visits") },
+                 { name: "Конверсия", color: "--lk-purple", value: share("joined", "eligible"), detail: detail("joined", "eligible") }] },
+      extra: { name: "Активные пациенты", color: "--accent", value: ds => { const r = clkUse(ds); return r && r.active; }, help: "Разные пациенты, которые заходили в кабинет в каждом интервале. Одного человека нельзя суммировать по дням." } });
+    const tbl = d.visits ? clkDoctorTable(days) : null;
+    if (tbl) body.append(tbl);
+    clkUsage(body, d, days, graph);
+    clkComposition(body, d);
+  }, "Графики и активность — за выбранный период. Состав кабинетов — на последнюю дату отчёта."));
+  root.append(lkFold("cards", "Заполнение кабинетов", "динамика, чего не хватает, врачи и пациенты", body => clkFilling(body, d, days),
+    "Графики и таблица учитывают выбранный период. Список «кому дозаполнить» — все открытые замечания."));
+  if (!d.visits) root.append(el("div", { class: "note-box" }, "Приёмы из YClients при сборке страницы не загрузились: охват, конверсия и заполнение по врачам появятся со следующим обновлением."));
+  root.append(el("div", { class: "note-box" }, clkVisitHelp + " " + clkJoinHelp + " " + clkFillHelp + ` Активность пациентов кабинет записывает с ${short(d.activity_since)}; просмотр кабинета из админки не считается.`));
 }
 
 // ── Раздел «Динамика» ──────────────────────────────────────────────────────
@@ -3943,6 +4298,7 @@ const TABS = [
   { id: "reviews", label: "Отзывы", view: viewReviews },
   { id: "admins", label: "Администраторы", view: viewAdmins },
   { id: "lk", label: "Личный кабинет", view: viewLk, when: () => !!lkData() },
+  { id: "clinic_lk", label: "Личный кабинет", view: viewClinicLk, when: () => !!clk() },
 ];
 const tabsOn = () => TABS.filter(t => !t.when || t.when());
 
