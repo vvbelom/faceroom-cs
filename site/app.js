@@ -8,7 +8,8 @@
    это чужой текст, и разметкой он быть не должен. */
 "use strict";
 
-let DATA = null;
+let DATA = null;          // то, что показывает раздел: студии сети или, если выбран город, — города
+let ALL = null;           // всё, что пришло в файле (см. «Другие города»)
 // Чья это страница: FaceRoom (по умолчанию) или клиника METOD iki. Подписи и
 // набор разделов приходят в самих данных (payload.org из cs_dashboard/build_data.py),
 // поэтому app.js у обеих страниц один и тот же.
@@ -16,8 +17,7 @@ const ORG_DEFAULT = { id: "faceroom", name: "FaceRoom", all_label: "Вся се�
                       doworks_by: "управляющими",
                       reviews_sources: "YClients и карты (Яндекс Карты, 2ГИС)" };
 const org = () => Object.assign({}, ORG_DEFAULT, (DATA && DATA.org) || {});
-const allLabel = () => org().all_label;
-const state = { tab: "calls", studio: "", period: "cur_week", query: "",
+const state = { tab: "calls", studio: "", allCities: false, period: "cur_week", query: "",
                 otherPeriod: "today",                      // период «Плана коммуникаций», см. switchTab
                 planFilter: { type: new Set(), status: new Set(), outcome: new Set() }, planGrain: "day",
                 tagFilter: { calls: new Set(), messages: new Set() }, listFilter: {}, reviewsKind: "public", admin: "",
@@ -119,7 +119,7 @@ async function enter(password) {
     const resp = await fetch("data.enc.json", { cache: "no-store" });
     if (!resp.ok) throw new Error("nodata");
     const blob = await resp.json();
-    try { DATA = await decrypt(blob, password); }
+    try { DATA = ALL = await decrypt(blob, password); }
     catch (e) { throw new Error("password"); }
     try { sessionStorage.setItem("fr-cs", password); } catch (e) { /* приватный режим */ }
     $("#gate").hidden = true; $("#app").hidden = false;
@@ -131,6 +131,36 @@ async function enter(password) {
     try { sessionStorage.removeItem("fr-cs"); } catch (x) { /* ничего */ }
   } finally { btn.disabled = false; }
 }
+
+// ── Другие города ──────────────────────────────────────────────────────────
+// Заказчица, 28.12.2026: «Переписки» и «Отзывы» остальных городов — в этом же отчёте, в списке студий «как у ЛК»,
+// но по умолчанию — СПб + Москва, как раньше. Города лежат в данных отдельно от сети (payload.cities, устройство то
+// же, что у самих данных), и раздел показывает либо сеть, либо города: render() подставляет нужное в DATA. Поэтому в
+// цифры сети они не попадают ни в одном разделе.
+// ── города: начало ──
+const CITY_TABS = ["messages", "reviews"];
+const ALL_CITIES = "*";                                   // «Все города» в списке студий
+const cityStudios = () => ((ALL && ALL.cities) || {}).studios || [];
+const hasCities = tab => CITY_TABS.includes(tab) && cityStudios().length > 0;
+const inCities = () => hasCities(state.tab) && (state.allCities || cityStudios().includes(state.studio));
+// Сеть целиком в этих двух разделах — «СПб + Москва»: рядом в списке — другие города.
+const networkLabel = () => (hasCities(state.tab) ? "СПб + Москва" : org().all_label);
+const allLabel = () => (inCities() ? "Все города" : networkLabel());
+// Что показать разделу. Всё, чего у городов нет (дата, «Доработки»), берётся из общих данных.
+function scopeData() {
+  if (!inCities()) return ALL;
+  return Object.assign(Object.create(ALL), ALL.cities, {
+    org: { ...ALL.org, reviews_sources: citySources() },
+    lk: ALL.lk && { ...ALL.lk, ratings: ALL.lk.city_ratings || [] } });
+}
+// Отзывы с карт есть не у всех городов и не за все дни — говорим об этом, а не показываем тишину как «отзывов не было».
+function citySources() {
+  const maps = ALL.cities.reviews.filter(r => r.source !== "YClients" && (!state.studio || r.studio === state.studio)).map(r => r.date);
+  if (!maps.length) return "YClients, отзывы с карт пока не собираются";
+  const last = maps.reduce((a, b) => (a > b ? a : b));
+  return last >= addDays(ALL.today, -14) ? "YClients и карты" : `YClients, отзывы с карт — по ${short(last)}`;
+}
+// ── города: конец ──
 
 // ── Периоды ────────────────────────────────────────────────────────────────
 // Календарные периоды вместо скользящих окон: границы понятны (пн–вс, 1-е
@@ -160,7 +190,7 @@ const prevMonth = m => iso(new Date(+m.slice(0, 4), +m.slice(5, 7) - 2, 15)).sli
 const lastOfMonth = m => iso(new Date(+m.slice(0, 4), +m.slice(5, 7), 0, 12)).slice(0, 10);
 // Месяцы, за которые есть хоть какие-то дневные данные, — новые сверху.
 function dataMonths() {
-  const days = [DATA.conversion.calls, DATA.conversion.messages, DATA.calls, DATA.msgstats || {}].flatMap(Object.keys);
+  const days = [ALL.conversion.calls, ALL.conversion.messages, ALL.calls, ALL.msgstats || {}].flatMap(Object.keys);
   const last = yesterday().slice(0, 7);
   const first = days.length ? days.reduce((a, b) => (a < b ? a : b)).slice(0, 7) : last;
   const out = [];
@@ -742,6 +772,9 @@ function addResponse(acc, r, weight) {
 const respMinutes = acc => (acc.weight ? Math.round(acc.sum / acc.weight / 6) / 10 : null);
 
 function convNote(ch, days) {
+  if (inCities()) return el("div", { class: "note-box" },
+    "Запись — новая запись в YClients в любой студии, созданная в день обращения или в следующие 7 дней. Перенос своей записи — ",
+    "не обращение: в конверсию не входит, как и обращения, где записи и не ждали («Не считали»). Правила те же, что у СПб и Москвы.");
   const first = firstDayWith(ch, "no_booking_expected");
   return el("div", { class: "note-box" },
     "Запись — новая запись в YClients в любой студии сети, созданная в день обращения или в следующие 7 дней (с 13.11.2026; ",
@@ -985,7 +1018,8 @@ function peopleCard(ch, days) {
   const title = "Кто требует внимания";
   card.append(el("div", { class: "card-head" }, el("h2", {}, title),
       dlButton(`${ch === "calls" ? "звонки" : "переписки"}-кто-требует-внимания.csv`, () => body)),
-    el("p", { class: "cap" }, `${state.studio || allLabel()} · ${periodCaption(days)} · строка — человек за день`));
+    el("p", { class: "cap" }, `${state.studio || allLabel()} · ${periodCaption(days)} · строка — человек за день` +
+      (inCities() ? " · время местное" : "")));
 
   const chips = el("div", { class: "chips", role: "group", "aria-label": "Показать" });
   const search = el("input", { class: "search", type: "search", placeholder: "Телефон, имя, текст",
@@ -1151,7 +1185,7 @@ function viewMessages(root) {
   const [, primaryTile] = convTiles("messages", days);
 
   const convSub = c.clients
-    ? [`${c.booked} из ${c.clients} обратившихся по записи`,
+    ? [`${c.booked} из ${c.clients} обратившихся по записи${inCities() ? sinceNote(firstDayWith("messages", "clients"), days) : ""}`,
        c.excluded ? el("br") : null,
        c.excluded ? `не считали ${c.excluded} · запись не предполагалась` : null]
     : noDataNote("messages", "clients", days);
@@ -1320,7 +1354,7 @@ function viewReviews(root) {
   const what = state.reviewsKind === "chat" ? "Оценки визитов из переписок"
     : state.reviewsKind === "lk" ? "Оценки визитов из кабинета"
     : state.reviewsKind === "public" ? "Публичные отзывы" : "Все отзывы";
-  const studioNote = state.reviewsKind !== "public" && state.studio ? " · по студиям оценки из переписок сохраняются с 30.09, раньше — только по сети" : "";
+  const studioNote = state.reviewsKind !== "public" && state.studio && !inCities() ? " · по студиям оценки из переписок сохраняются с 30.09, раньше — только по сети" : "";
 
   // По дням — окно следует за периодом сверху, как в «Звонках»/«Перепиках».
   const cd = chartDays();
@@ -1403,7 +1437,7 @@ function viewReviews(root) {
         el("td", { "data-l": "Сообщение", class: "cmt" }, r.text || "—")) }));
     if (chat.trimmed) root.append(el("div", { class: "note-box" },
       `${listsNoteText()} Все оценки за период — в плитках и на графике.`));
-    else if (!rows.length) root.append(el("div", { class: "note-box" },
+    else if (!rows.length && !inCities()) root.append(el("div", { class: "note-box" },
       "Оценки из переписок по отдельным клиентам сохраняются с 30.09.2026. За более ранние дни есть только общий счёт по сети — он в плитках и на графике."));
   }
 }
@@ -1783,8 +1817,9 @@ const LK_USER_SCOPES = [["other", "Другие студии"], ["team", "Ком
 const lkUserStudios = () => { const s = (lkData().totals || {}).studios; return s && typeof s === "object" ? s : null; };
 const LK_EXPERTS_PAGE = 30;
 // Города, где работает кабинет, кроме сети управляющих (DATA.lk.regions; заказчица, 10.12.2026: «на странице ЛК
-// добавить остальные города, где есть ЛК»). Они есть только в этом разделе: в общий список студий (DATA.studios) и в
-// остальные разделы страницы не входят. «Вся сеть» — по-прежнему студии управляющих, вместе с городами — «Сеть и города».
+// добавить остальные города, где есть ЛК»). В общий список студий (DATA.studios) они не входят. «Вся сеть» —
+// по-прежнему студии управляющих, вместе с городами — «Сеть и города». В «Переписках» и «Отзывах» города — отдельно
+// от сети, см. «Другие города» выше.
 const lkRegions = () => ((lkData() && lkData().regions) || []).filter(s => !DATA.studios.includes(s));
 const lkStudios = () => [...DATA.studios, ...lkRegions()];
 const lkAllLabel = () => (lkRegions().length ? "Сеть и города" : allLabel());
@@ -3911,9 +3946,10 @@ const TABS = [
 ];
 const tabsOn = () => TABS.filter(t => !t.when || t.when());
 
-// Студии раздела: общий список, а в «Личном кабинете» — ещё и города, где работает кабинет.
-const studiosOf = tab => (tab === "lk" && lkData() ? lkStudios() : DATA.studios);
-function setStudio(s) { state.studio = s; save(); render(); window.scrollTo({ top: 0, behavior: "smooth" }); }
+// Студии раздела: общий список, а в «Личном кабинете», «Переписках» и «Отзывах» — ещё и города.
+const studiosOf = tab => (tab === "lk" && lkData() ? lkStudios() : hasCities(tab) ? [...ALL.studios, ...cityStudios()] : ALL.studios);
+function pickStudio(s) { state.allCities = s === ALL_CITIES; state.studio = state.allCities ? "" : s; }
+function setStudio(s) { pickStudio(s); save(); render(); window.scrollTo({ top: 0, behavior: "smooth" }); }
 // У «Плана коммуникаций» свой период: им пользуются каждый день, и он открывается на «Сегодня».
 // Период остальных разделов при этом не сбивается.
 function switchTab(id) {
@@ -3921,7 +3957,7 @@ function switchTab(id) {
   state.tab = id;
 }
 function save() {
-  try { localStorage.setItem("fr-cs-view", JSON.stringify({ tab: state.tab, studio: state.studio,
+  try { localStorage.setItem("fr-cs-view", JSON.stringify({ tab: state.tab, studio: state.allCities ? ALL_CITIES : state.studio,
     period: state.tab === "plan" ? state.otherPeriod : state.period,
     reviewsKind: state.reviewsKind, dynSlice: state.dynSlice, funnelMode: state.funnelMode,
     funnelChannel: state.funnelChannel, funnelGroup: state.funnelGroup })); }
@@ -3932,7 +3968,7 @@ function restore() {
     const v = JSON.parse(localStorage.getItem("fr-cs-view") || "{}");
     if (PERIODS.some(p => p.id === v.period) || dataMonths().includes(monthOf(v.period))) state.period = v.period;
     if (tabsOn().some(t => t.id === v.tab)) switchTab(v.tab);
-    if (!v.studio || studiosOf(state.tab).includes(v.studio)) state.studio = v.studio || "";
+    if (studiosOf(state.tab).includes(v.studio) || (v.studio === ALL_CITIES && hasCities(state.tab))) pickStudio(v.studio);
     if (v.reviewsKind === "chat" || v.reviewsKind === "public" || v.reviewsKind === "all"
         || (v.reviewsKind === "lk" && lkData())) state.reviewsKind = v.reviewsKind;
     for (const [ch] of DYN_CH) {
@@ -3947,13 +3983,17 @@ function restore() {
 function renderFilters() {
   const f = $("#filters");
   f.textContent = "";
-  const regions = state.tab === "lk" && lkData() ? lkRegions() : [];
+  const lk = state.tab === "lk" && lkData();
+  const cities = lk ? lkRegions() : hasCities(state.tab) ? cityStudios() : [];
+  const option = s => el("option", { value: s, selected: s === state.studio }, s);
   const sel = el("select", { "aria-label": "Студия" },
-    el("option", { value: "" }, regions.length ? lkAllLabel() : allLabel()),
-    DATA.studios.map(s => el("option", { value: s, selected: s === state.studio }, s)),
-    regions.length ? el("optgroup", { label: "Другие города" }, regions.map(s => el("option", { value: s, selected: s === state.studio }, s))) : null);
+    el("option", { value: "" }, lk ? lkAllLabel() : networkLabel()),
+    ALL.studios.map(option),
+    cities.length ? el("optgroup", { label: "Другие города" },
+      lk || cities.length < 2 ? null : el("option", { value: ALL_CITIES, selected: state.allCities }, "Все города"),
+      cities.map(option)) : null);
   sel.addEventListener("change", () => setStudio(sel.value));
-  if (DATA.studios.length > 1) f.append(sel);    // у клиники одна «студия» — выбирать нечего
+  if (ALL.studios.length > 1) f.append(sel);     // у клиники одна «студия» — выбирать нечего
   f.append(el("div", { class: "seg", role: "group", "aria-label": "Период" },
     periodsOf(state.tab).map(p => el("button", { type: "button", "aria-pressed": String(p.id === state.period && !(state.tab === "funnel" && funnelRange)),
       onclick: () => { state.period = p.id; if (state.tab === "funnel") funnelRange = null; save(); render(); } }, p.label))));
@@ -3984,9 +4024,11 @@ function renderContent() {
 }
 
 function render() {
+  DATA = ALL;
   if (!tabsOn().some(t => t.id === state.tab)) switchTab(tabsOn()[0].id);   // раздела нет в этих данных
-  // Студия города выбрана в «Личном кабинете», а раздел уже другой — там её нет
-  if (state.studio && !studiosOf(state.tab).includes(state.studio)) { state.studio = ""; save(); }
+  // Выбран город, а раздел уже другой — там городов нет
+  if (state.studio ? !studiosOf(state.tab).includes(state.studio) : state.allCities && !hasCities(state.tab)) { pickStudio(""); save(); }
+  DATA = scopeData();
   renderTabs(); renderFilters(); renderContent();
 }
 
@@ -4048,7 +4090,7 @@ function doworksPanel() {
       el("div", { class: "modal-body" }, body)));
 
   const draw = () => {
-    const open = DATA.doworks || [], done = DATA.doworks_done || [];
+    const open = ALL.doworks || [], done = ALL.doworks_done || [];
     const items = view === "done" ? done : open;
     cap.textContent = view === "done"
       ? "Разобранные отметки: «Пчёлка» нашла причину и исправила, проверила, что бот прав, или разбор закрыли вручную. Итог — в правой колонке."
@@ -4088,11 +4130,11 @@ function doworksPanel() {
         el("td", { "data-l": "Отметил" }, `${r.manager} · ${short(r.marked_at)}`),
         el("td", { "data-l": last, class: "cmt" }, doworksStatus(view === "done" ? r.done : r.pchelka)),
         view === "done" ? null : el("td", { "data-l": "", class: "note-col" }, doworksResolveAction(r, () => {
-          const idx = DATA.doworks.indexOf(r);
-          if (idx >= 0) DATA.doworks.splice(idx, 1);
+          const idx = ALL.doworks.indexOf(r);
+          if (idx >= 0) ALL.doworks.splice(idx, 1);
           // Закрытая вручную — сразу в «Разобрано», как будет и после следующей сборки
-          DATA.doworks_done = [{ ...r, done: { by: "manager", label: "✓ отмечено выполненным", note: "",
-                                               at: new Date().toISOString().slice(0, 10) } }, ...(DATA.doworks_done || [])];
+          ALL.doworks_done = [{ ...r, done: { by: "manager", label: "✓ отмечено выполненным", note: "",
+                                               at: new Date().toISOString().slice(0, 10) } }, ...(ALL.doworks_done || [])];
           renderDoworksButton();
           draw();
         }))))))));
@@ -4103,7 +4145,7 @@ function doworksPanel() {
 }
 function renderDoworksButton() {
   const btn = $("#doworks-btn");
-  const n = (DATA.doworks || []).length;
+  const n = (ALL.doworks || []).length;
   btn.hidden = !org().doworks;                   // есть ли «Пчёлка» — решают данные (payload.org.doworks)
   if (btn.hidden) return;
   btn.title = n ? `Доработки (${n})` : "Доработки";
