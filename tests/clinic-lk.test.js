@@ -8,8 +8,8 @@ const src = fs.readFileSync(path.join(__dirname, "..", "site", "app.js"), "utf8"
 const take = re => { const m = src.match(re); assert(m, `нет в app.js: ${re}`); return m[0]; };
 const block = src.slice(src.indexOf("// ── ЛК клиники, расчёт: начало ──"), src.indexOf("// ── ЛК клиники, расчёт: конец ──"));
 assert(block.length > 100, "блок расчёта не найден");
-const load = data => new Function("DATA", take(/const parseDay = .*\n/) + take(/const iso = .*\n/) + take(/const addDays = .*\n/) + block +
-  "\nreturn { clkStats, clkNew, clkAccounts, clkUse, clkOpenIssues, clkIssues, clkEntered };")({ clinic_lk: data });
+const load = data => new Function("DATA", take(/const parseDay = .*\n/) + take(/const iso = .*\n/) + take(/const addDays = .*\n/) + take(/const dayRange = .*\n/) + block +
+  "\nreturn { clkStats, clkNew, clkAccounts, clkUse, clkOpenIssues, clkIssues, clkEntered, clkFillMonth, clkVisitMonth, clkWeek, clkTodoDoctors };")({ clinic_lk: data });
 const days = (a, b) => { const out = []; for (let t = Date.parse(a); t <= Date.parse(b); t += 864e5) out.push(new Date(t).toISOString().slice(0, 10)); return out; };
 let failed = 0;
 const check = (name, fn) => { try { fn(); console.log("ok  ", name); } catch (e) { failed++; console.log("FAIL", name, "\n     ", e.message); } };
@@ -90,6 +90,38 @@ check("Не заполнено на конец дня: закрытое в эт�
 check("Дозаполнили — без снятых вручную", () => {
   assert.deepEqual(api.clkIssues(dec), { closed: 1, opened: 3 });
   assert.equal(api.clkIssues(["2026-12-01"]), null);
+});
+// Верх раздела (просьба клиники 29.12.2026)
+check("Заполнение за месяц: все пациенты с приёмов, без кабинета — незаполненный", () => {
+  assert.deepEqual(api.clkFillMonth("2026-12"), { visits: 5, full: 2 });
+  assert.deepEqual(api.clkFillMonth("2026-11"), { visits: 1, full: 1 });
+  assert.deepEqual(api.clkFillMonth("2026-10"), { visits: 0, full: 0 });
+});
+check("Заполнение за месяц: кабинет завели через неделю после приёма и заполнили — засчитан", () => {
+  const a = load({ ...D, patients: D.patients.map((p, i) => (i === 3 ? { ...p, m: [] } : p)) });
+  assert.equal(a.clkFillMonth("2026-12").full, 3);
+  assert.equal(a.clkStats(dec).full, 2);                        // в показателях периода — по-прежнему нет
+});
+check("Заполнение за месяц: о ком неизвестно — не считаем; YClients не ответил — нет данных", () => {
+  const a = load({ ...D, patients: D.patients.map((p, i) => (i === 1 ? { ...p, m: null } : p)) });
+  assert.deepEqual(a.clkFillMonth("2026-12"), { visits: 4, full: 2 });
+  assert.equal(load({ ...D, visits: null }).clkFillMonth("2026-12"), null);
+});
+check("Месяц — последний с приёмами: 3 января это ещё декабрь", () => {
+  assert.equal(load({ ...D, to: "2027-01-02" }).clkVisitMonth(), "2026-12");
+  assert.equal(load({ ...D, visits: null }).clkVisitMonth(), "2026-12");
+});
+check("Пользовались за последнюю неделю: семь дней по последний день данных, разные пациенты", () => {
+  const w = api.clkWeek();
+  assert.deepEqual([w.days.length, w.days[0], w.days.at(-1), w.active], [7, "2026-12-21", "2026-12-27", 1]);
+  assert.equal(load({ ...D, to: "2026-12-16" }).clkWeek().active, 2);
+  assert.equal(load({ ...D, activity: {} }).clkWeek().active, 0);
+});
+check("Кому дозаполнить по врачам: у кого больше — выше, внутри — кто висит дольше", () => {
+  const t = (d, name, age) => ({ d, name, age, visit: "2026-12-10", items: ["план"] });
+  const a = load({ ...D, todo: [t(1, "Белкина", 3), t(2, "Орлова", 1), t(2, "Громова", 9), t(2, "Дубова", 9), t(0, "Зимина", 2)] });
+  assert.deepEqual(a.clkTodoDoctors().map(g => [g.id, g.list.map(x => x.name)]), [[2, ["Громова", "Дубова", "Орлова"]], [0, ["Зимина"]], [1, ["Белкина"]]]);
+  assert.deepEqual(api.clkTodoDoctors(), []);
 });
 console.log(failed ? `\nНе прошло: ${failed}` : "\nВсе проверки прошли");
 process.exit(failed ? 1 : 0);
