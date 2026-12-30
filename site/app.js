@@ -3409,10 +3409,136 @@ function dynTotals(ch, month, studio = state.studio) {
   return t;
 }
 
-function dynChart(ch, chLabel) {
-  const slice = state.dynSlice[ch] || "day";
-  const months = dynMonths();
-  const totals = months.map(m => dynTotals(ch, m));
+// Представление тех же точек, что на графиках. Выбор канала и сортировка живут только на странице.
+const dynView = { ch: "messages", primary: false, key: "delta", dir: 1, filter: 0 };
+const dynDiff = (a,b) => a == null || b == null ? null : a-b;
+const dynPp = x => x == null ? "—" : (x>0?"+":"") + x + " п.п.";
+
+function dynSpark(row, network, months) {
+  const button = el("button", {type:"button",class:"dyn-spark","aria-label":"По месяцам · "+row.name});
+  const svg = svgEl("svg",{viewBox:"0 0 124 36","aria-hidden":"true"});
+  let last;
+  row.values.forEach((v,i)=>{
+    const x = 119 - (row.values.length-1-i)*114/Math.max(1,row.values.length-1);
+    if(v == null){ last=null; return; }
+    const y = 33-v*.3;
+    if(last) svg.append(svgEl("line",{x1:last.x,y1:last.y,x2:x,y2:y,stroke:"currentColor","stroke-width":2}));
+    svg.append(svgEl("circle",{cx:x,cy:y,r:i===months.length-1?3:2,fill:"currentColor"}));
+    last={x,y};
+  });
+  button.append(svg);
+  function close(){
+    button.querySelector(".dyn-popup")?.remove();
+    window.removeEventListener("scroll",close,true);
+    window.removeEventListener("resize",close);
+  }
+  function show(){
+    if(button.querySelector(".dyn-popup"))return;
+    const box=el("span",{class:"dyn-popup",role:"tooltip"},el("b",{},row.name),
+      months.map((m,i)=>el("span",{},monthLabel(m),el("strong",{},fmtPct(row.values[i])),
+        row===network ? null : el("small",{},"Сеть "+fmtPct(network.values[i])+" · "+dynPp(dynDiff(row.values[i],network.values[i]))),
+        el("small",{},row.details[i]||"Нет данных"))));
+    document.querySelector(".dyn-popup")?.parentElement?.onblur?.();
+    button.append(box);
+    window.addEventListener("scroll",close,true);
+    window.addEventListener("resize",close);
+    const r=button.getBoundingClientRect();
+    box.style.left=Math.max(8,Math.min(innerWidth-box.offsetWidth-8,r.left))+"px";
+    box.style.top=Math.max(8,r.bottom+box.offsetHeight+8<innerHeight?r.bottom+4:r.top-box.offsetHeight-4)+"px";
+  }
+  button.onpointerenter=e=>{if(e.pointerType==="mouse")show()};
+  button.onpointerleave=e=>{if(e.pointerType==="mouse")close()};
+  button.onblur=close;
+  button.onkeydown=e=>{if(e.key==="Escape")close()};
+  button.onclick=()=>{button.focus({preventScroll:true});show()};
+  return button;
+}
+
+function dynStudios(expanded) {
+  const view=dynView, ch=view.ch, slice=state.dynSlice[ch], months=dynMonths();
+  const last=months.at(-1), prev=months.at(-2);
+  const fold=el("details",{class:"card lk-detail dyn-fold",open:expanded},
+    el("summary",{},"Динамика по студиям",el("small",{}," · "+(state.studio||allLabel()))));
+  if(!last){fold.append("Нет данных");return fold}
+  const {val,det}=dynAccessors(slice);
+  function prepare(studio){
+    const ts=months.map(m=>dynTotals(ch,m,studio));
+    const values=ts.map(t=>val(t,view.primary)), details=ts.map(t=>det(t,view.primary));
+    const v=values.at(-1), t=ts.at(-1);
+    return {studio,name:studio||allLabel(),values,details,v,last:t.last,
+      booked:v==null?null:(view.primary?t.pnum:t.num)[slice],
+      weak:ts.slice(-2).some(x=>{const n=view.primary?x.primary:x.clients;return n>0&&n<20}),
+      delta:dynDiff(v,values.at(-2))};
+  }
+  const network=prepare("");
+  const rows=DATA.studios.map(prepare);
+  for(const r of rows)r.gap=dynDiff(r.v,network.v);
+  const body=el("div",{class:"dyn-body"});
+  const filters=[["Все",()=>true],["Снижение",r=>r.delta<0],["Рост",r=>r.delta>0],
+    ["Ниже сети",r=>r.gap<0],["Требуют внимания",r=>r.gap<0&&r.delta<0]];
+  function segment(label,items,current,change){
+    return el("div",{},el("p",{class:"cap"},label),el("div",{class:"seg",role:"group","aria-label":label},
+      items.map(([id,text])=>el("button",{type:"button","aria-pressed":String(id===current),
+        onclick:()=>{view.filter=0;change(id)}},text))));
+  }
+  function refresh(){fold.replaceWith(dynStudios(true))}
+  fold.append(el("div",{class:"dyn-groups"},
+    segment("Канал",DYN_CH,ch,id=>{view.ch=id;refresh()}),
+    segment("Клиенты",[[false,"Все обратившиеся"],[true,"Первичные"]],view.primary,id=>{view.primary=id;refresh()}),
+    segment("Когда записались",DYN_SLICES,slice,id=>{
+      state.dynSlice[ch]=id;save();renderContent();
+      $(".dyn-fold").open=true;
+    })));
+  const provisional=network.last && addDays(network.last,{day:0,week:7,month:30}[slice])>yesterday();
+  fold.append(el("p",{class:"cap"},monthLabel(last)+(network.last?" по "+short(network.last):" · нет данных")+
+    (prev?" · сравнение с "+monthLabel(prev).toLowerCase():"")+
+    (provisional?" · предварительно, срок записи ещё не прошёл":"")),body);
+  function cell(r){
+    const tone=r===network||r.gap==null?"neutral":r.gap<0?"below":"above";
+    return el("tr",{class:"dyn-"+tone+(state.studio&&r.studio===state.studio?" dyn-selected":"")},
+      el("td",{},lkButton(r.name,()=>{view.filter=0;setStudio(r.studio)}),r.weak?" *":""),
+      el("td",{},dynSpark(r,network,months)),
+      el("td",{},el("span",{class:"dyn-meter"},r.v==null?null:el("i",{},
+        el("i",{style:"width:"+r.v+"%"}),r===network||network.v==null?null:el("em",{style:"left:"+network.v+"%"})),
+        el("b",{},fmtPct(r.v)))),
+      el("td",{},r.details.at(-1)||"—"),
+      el("td",{class:r.weak?"":r.delta<0?"dyn-loss":r.delta>0?"dyn-gain":""},dynPp(r.delta)),
+      el("td",{},dynPp(r.gap)));
+  }
+  function draw(){
+    const visible=rows.filter(filters[view.filter][1]);
+    const cols=[["studio","Студия"],["","За "+months.length+" мес."],["v","Конверсия"],["booked","Записались"],
+      ["delta","Изменение"],["gap","К сети"]];
+    visible.sort((a,b)=>{
+      const x=a[view.key],y=b[view.key];
+      if(x==null||y==null)return Number(x==null)-Number(y==null);
+      return view.dir*(typeof x==="string"?x.localeCompare(y,"ru"):x-y);
+    });
+    const head=cols.map(([k,label])=>{
+      const active=k===view.key;
+      return el("th",{"aria-sort":active?(view.dir===1?"ascending":"descending"):null},
+        !k?label:lkButton(label+(active?(view.dir===1?" ↑":" ↓"):" ↕"),()=>{
+          view.dir=active?-view.dir:k==="studio"?1:-1;view.key=k;draw()
+        },"dyn-sort"));
+    });
+    const buttons=filters.map(([label,match],i)=>el("button",{class:"lk-soft",type:"button",
+      "aria-pressed":String(view.filter===i),onclick:()=>{view.filter=i;draw()}},label+" · "+rows.filter(match).length));
+    body.replaceChildren(el("div",{class:"lk-actions"},buttons,lkInfo("Требуют внимания",
+      "Конверсия снизилась к предыдущему месяцу и сейчас ниже результата сети. Учитываем выбранные канал, группу клиентов и срок записи. Сравнение в процентных пунктах. У неполного месяца результат может измениться.")),
+      el("div",{class:"tbl-wrap"},el("table",{},el("thead",{},el("tr",{},head)),
+        el("tbody",{},visible.length?visible.map(cell):el("tr",{},el("td",{colspan:6},"Нет студий по этому фильтру"))),
+        el("tfoot",{},cell(network)))),
+      rows.some(r=>r.v==null||r.delta==null)||network.v==null||network.delta==null
+        ? el("p",{class:"cap"},"Прочерк — нет обращений или данных для расчёта. Если нет показателя сети, сравнение с ней недоступно.") : "",
+      el("p",{class:"cap"},el("i",{class:"dyn-above"})," На уровне сети или выше　",el("i",{class:"dyn-below"}),
+        " Ниже сети　│ Отметка сети · Цвет по последнему месяцу. Нажмите на линию для детализации.",
+        visible.some(r=>r.weak)?" * Меньше 20 обращений в одном из двух месяцев.":""));
+  }
+  draw();
+  return fold;
+}
+
+function dynAccessors(slice) {
   const val = (t, primary) => {
     if (!t.days) return null;
     if (t.unknown.has(primary ? `p_${slice}` : slice)) return null;
@@ -3424,9 +3550,21 @@ function dynChart(ch, chLabel) {
     const num = primary ? t.pnum[slice] : t.num[slice], den = primary ? t.primary : t.clients;
     return den ? `${num} из ${den}` : null;
   };
+  return {val, det};
+}
+
+function dynChart(ch, chLabel) {
+  const slice = state.dynSlice[ch] || "day";
+  const months = dynMonths();
+  const totals = months.map(m => dynTotals(ch, m));
+  const {val,det}=dynAccessors(slice);
   const seg = el("div", { class: "seg", role: "group", "aria-label": "Срез" },
     DYN_SLICES.map(([id, lab]) => el("button", { type: "button", "aria-pressed": String(id === slice),
-      onclick: () => { state.dynSlice[ch] = id; save(); render(); } }, lab)));
+      onclick: () => { state.dynSlice[ch] = id;
+        const open = $(".dyn-fold")?.open;
+        dynView.ch = ch; dynView.filter = 0;
+        save(); render();
+        if (open !== undefined) $(".dyn-fold").open = open; } }, lab)));
   const lastMonth = months[months.length - 1];
   const lastT = totals[totals.length - 1];
   const unfinished = lastT && lastT.last && lastT.last < lastOfMonth(lastMonth) ? ` · ${monthLabel(lastMonth)} — по ${short(lastT.last)}` : "";
@@ -3502,7 +3640,20 @@ function neverBookedCard() {
     tbl || el("div", { class: "empty-box" }, trimmed
       ? `Списки людей хранятся с ${short(DATA.lists_from)} — за этот месяц остались только цифры`
       : "За этот месяц таких нет"));
-  if (rows.length > PAGE) {
+  if (org().id === "faceroom" && tbl) {
+    // Все строки остаются доступны штатному экспорту CSV.
+    const trs = [...tbl.querySelectorAll("tbody tr")];
+    const pager = el("div", {});
+    function showPage(page) {
+      trs.forEach((tr,i) => { tr.hidden = Math.floor(i / 10) !== page; });
+      pager.replaceChildren(lkPager(rows.length,page,next => {
+        showPage(next);
+        if (card.getBoundingClientRect().top < 0) card.scrollIntoView({block:"start"});
+      }));
+    }
+    card.append(pager);
+    showPage(0);
+  } else if (rows.length > PAGE) {
     const more = el("button", { class: "more", type: "button", onclick: () => {
       tbl.querySelectorAll("tr[hidden]").forEach(tr => { tr.hidden = false; });
       more.remove();
@@ -3514,6 +3665,9 @@ function neverBookedCard() {
 
 function viewDynamics(root) {
   root.append(el("div", { class: "grid2" }, ...DYN_CH.map(([ch, lab]) => dynChart(ch, lab))));
+  if (org().id === "faceroom" && DATA.studios.length > 1) {
+    root.append(dynStudios(!state.studio));
+  }
   root.append(neverBookedCard());
   root.append(el("div", { class: "note-box" },
     "Обращения одни и те же, меняется только срок: «в день обращения» — запись создана в тот же день (так считает вечерний ",
@@ -4378,7 +4532,7 @@ const tabsOn = () => TABS.filter(t => !t.when || t.when());
 // Студии раздела: общий список, а в «Личном кабинете», «Переписках» и «Отзывах» — ещё и города.
 const studiosOf = tab => (tab === "lk" && lkData() ? lkStudios() : hasCities(tab) ? [...ALL.studios, ...cityStudios()] : ALL.studios);
 function pickStudio(s) { state.allCities = s === ALL_CITIES; state.studio = state.allCities ? "" : s; }
-function setStudio(s) { pickStudio(s); save(); render(); window.scrollTo({ top: 0, behavior: "smooth" }); }
+function setStudio(s) { if (state.tab === "dynamics") dynView.filter = 0; pickStudio(s); save(); render(); window.scrollTo({ top: 0, behavior: "smooth" }); }
 // У «Плана коммуникаций» свой период: им пользуются каждый день, и он открывается на «Сегодня».
 // Период остальных разделов при этом не сбивается.
 function switchTab(id) {
@@ -4422,6 +4576,8 @@ function renderFilters() {
       lk || cities.length < 2 ? null : el("option", { value: ALL_CITIES, selected: state.allCities }, "Все города"),
       cities.map(option)) : null);
   sel.addEventListener("change", () => setStudio(sel.value));
+  if (state.tab === "dynamics" && org().id === "faceroom" && state.studio)
+    f.append(lkButton("← Вся сеть", () => setStudio(""), "lk-soft"));
   if (ALL.studios.length > 1) f.append(sel);     // у клиники одна «студия» — выбирать нечего
   f.append(el("div", { class: "seg", role: "group", "aria-label": "Период" },
     periodsOf(state.tab).map(p => el("button", { type: "button", "aria-pressed": String(p.id === state.period && !(state.tab === "funnel" && funnelRange)),
