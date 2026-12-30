@@ -2,7 +2,7 @@
 function mountCommunicationPlan(host, plan, days, previousDays, currentDay, studio, studioNames, period, selectStudio) {
 'use strict'
 const shadow=host.attachShadow({mode:'open'})
-shadow.innerHTML='<link rel="stylesheet" href="plan.css"><div id="report"></div><div class="tip" id="tip" hidden></div><dialog id="detail"></dialog>'
+shadow.innerHTML='<link rel="stylesheet" href="plan.css?v=20261231-2"><div id="report"></div><div class="tip" id="tip" hidden></div><dialog id="detail"></dialog>'
 const esc=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;')
 const dayNo=v=>Math.floor(Date.parse(v+'T00:00:00Z')/86400000)
 const todayNo=dayNo(currentDay)
